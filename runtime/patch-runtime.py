@@ -79,6 +79,8 @@ WINEX11_X_FLUSH_GOT = 0x6fb80
 WINEX11_UNMANAGED_CAVE = 0x51cc0
 WINEX11_TAB_CAVE = 0x51d00
 WS_EX_TOPMOST_NOACTIVATE = 0x8000008
+WS_CHILD_POPUP = 0xc0000000
+WS_CHILD = 0x40000000
 XA_CARDINAL = 6
 TASKBAR_TAB_PROPERTY = b'_WINE_TASKBAR_TAB'
 WINEX11_TEXT_SEGMENT = 0x7000
@@ -432,6 +434,35 @@ def overlay_unmanaged_sites():
 	return sites
 
 
+def overlay_managed_sites():
+	# The same entry and cave as overlay_unmanaged_sites(), which this build leaves out, so the space up to the hidden-iconic cave is free.
+	cave, emit = assembler(WINEX11_UNMANAGED_CAVE)
+	emit(bytes.fromhex('575652'))
+	emit(bytes.fromhex('48c7c6ecffffff' 'ba0a000000'))
+	emit(bytes.fromhex('ff15'), WINEX11_CALL_HWND_PARAM_GOT)
+	emit(bytes.fromhex('5a5e5f'))
+	emit(bytes.fromhex('25') + struct.pack('<I', WS_EX_TOPMOST_NOACTIVATE))
+	emit(bytes.fromhex('3d') + struct.pack('<I', WS_EX_TOPMOST_NOACTIVATE))
+	emit(bytes.fromhex('752a'))
+	emit(bytes.fromhex('575652'))
+	emit(bytes.fromhex('48c7c6f0ffffff' 'ba0a000000'))
+	emit(bytes.fromhex('ff15'), WINEX11_CALL_HWND_PARAM_GOT)
+	emit(bytes.fromhex('5a5e5f'))
+	emit(bytes.fromhex('25') + struct.pack('<I', WS_CHILD_POPUP))
+	emit(bytes.fromhex('3d') + struct.pack('<I', WS_CHILD))
+	emit(bytes.fromhex('7406'))
+	emit(bytes.fromhex('b801000000' 'c3'))
+	emit(WINEX11_IS_WINDOW_MANAGED_PROLOGUE)
+	emit(bytes.fromhex('e9'), WINEX11_IS_WINDOW_MANAGED_BODY)
+	assert WINEX11_UNMANAGED_CAVE + len(cave) <= WINEX11_HIDDEN_CAVE
+
+	is_managed = bytes.fromhex('e9') + rel32(WINEX11_UNMANAGED_CAVE, WINEX11_IS_WINDOW_MANAGED + 5)
+	return [
+		(WINEX11_IS_WINDOW_MANAGED, WINEX11_IS_WINDOW_MANAGED_PROLOGUE, is_managed + b'\x90' * 3),
+		(WINEX11_UNMANAGED_CAVE, bytes(len(cave)), bytes(cave)),
+	]
+
+
 def thread_input_detach_sites():
 	cave, emit = assembler(WINESERVER_CAVE)
 	emit(bytes.fromhex('4d85ff743f'))
@@ -595,12 +626,23 @@ PATCHES = {
 			grow_text_segment(WINEX11_TEXT_SEGMENT, WINEX11_TEXT_SEGMENT_SIZE, WINEX11_RODATA),
 		],
 		'above_fullscreen': overlay_unmanaged_sites(),
+		# is_window_managed() left the pet-sized click layer unmanaged, so it stayed over fullscreen games as a dead spot after the pet went under.
+		# Tappo's always-on-top, no-activate windows are now managed, so the click layer stacks with the pet as on Windows.
+		'below_fullscreen': overlay_managed_sites(),
 	},
 }
 
 
 def patch_sites(patch, above_fullscreen=True):
-	return patch['sites'] + (patch.get('above_fullscreen', []) if above_fullscreen else [])
+	# return patch['sites'] + (patch.get('above_fullscreen', []) if above_fullscreen else [])
+	return patch['sites'] + patch.get('above_fullscreen' if above_fullscreen else 'below_fullscreen', [])
+
+
+def other_build_sites(patch, above_fullscreen=True):
+	# Both builds jump from the same place, so only what differs from this build's sites tells them apart.
+	wanted = set((start, replacement) for start, _, replacement in patch_sites(patch, above_fullscreen))
+	other = patch.get('below_fullscreen' if above_fullscreen else 'above_fullscreen', [])
+	return [site for site in other if (site[0], site[2]) not in wanted]
 
 
 def patch_file(path, patch, above_fullscreen):

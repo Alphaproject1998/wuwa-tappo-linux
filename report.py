@@ -111,7 +111,9 @@ LOG_SIGNATURES = (
 	('bridge', r'not keeping the pet on its screen', 'The bridge couldn\'t keep the pet on its screen'),
 	('bridge', r'leaving the pet on .*, as ', 'The bridge gave up putting the pet back on its screen'),
 	('bridge', r'not putting a copy of the pet', 'The bridge couldn\'t make the taskbar copy of the pet'),
-	('bridge', r'not pinning the taskbar copy|not loading pin-copy|KWin would not (?:load|start)', 'KWin wouldn\'t run the script that tells the bridge when a fullscreen window covers the taskbar copy'),
+	# ('bridge', r'not pinning the taskbar copy|not loading pin-copy|KWin would not (?:load|start)', 'KWin wouldn\'t run the script that tells the bridge when a fullscreen window covers the taskbar copy'),
+	('bridge', r'not pinning the taskbar copy|not loading pin-copy|KWin would not (?:load|start) pin-copy', 'KWin wouldn\'t run the script that tells the bridge when a fullscreen window covers the taskbar copy'),
+	('bridge', r'not loading front-window|KWin would not (?:load|start) front-window|not asking KWin which window is in front|lost the session bus|front-window\.js sent something unreadable', 'The bridge couldn\'t hear from KWin which window is in front, so fullscreen Wayland games don\'t start game mode'),
 	('wine', r'X connection to .* broken', 'Wine lost its connection to Xwayland'),
 	('wine', r'X Error of failed request', 'An X error killed a Wine process'),
 	('wine', r'wine: Unhandled|Unhandled page fault', 'A Wine process crashed'),
@@ -374,6 +376,11 @@ def missing_sites(path, sites):
 def bridge_constant(name):
 	match = re.search(rf"^{name} = b?'([^']*)'$", read_text(BRIDGE), re.M)
 	return match.group(1) if match else None
+
+
+def kwin_script_loaded(name):
+	loaded = run('busctl', '--user', '--json=short', 'call', 'org.kde.KWin', '/Scripting', 'org.kde.kwin.Scripting', 'isScriptLoaded', '--', 's', name)
+	return 'true' in loaded if loaded else None
 
 
 def bridge_libraries():
@@ -758,7 +765,8 @@ def runtime(report):
 		sites = patcher.patch_sites(patch, above)
 		missing = missing_sites(RUNTIME / relative_path, sites)
 		# Sites left out on purpose have to be absent too.
-		left_out = [] if above else patch.get('above_fullscreen', [])
+		# left_out = [] if above else patch.get('above_fullscreen', [])
+		left_out = patcher.other_build_sites(patch, above)
 		unwanted = [start for start, _, _ in left_out if start not in missing_sites(RUNTIME / relative_path, left_out)]
 		total += len(sites)
 		absent += len(missing)
@@ -767,12 +775,15 @@ def runtime(report):
 		if missing:
 			line += f', missing {", ".join(hex(start) for start in missing)}'
 		if unwanted:
-			line += f', above-fullscreen sites in place though it was turned off: {", ".join(hex(start) for start in unwanted)}'
+			line += f', sites for the {"--no-above-fullscreen" if above else "above-fullscreen"} build in place: {", ".join(hex(start) for start in unwanted)}'
 		lines.append(line)
 	if absent:
 		summary['Runtime'] += f', {absent} of {total} patch sites missing'
 		report.flag(f'The patched Wine doesn\'t match this checkout, {absent} of its {total} patch sites aren\'t in place (./install.sh rebuilds it)')
-	if extra:
+	if extra and above:
+		summary['Runtime'] += ', built for --no-above-fullscreen though that\'s off'
+		report.flag('The patched Wine leaves the pet to the window manager though it should keep it above fullscreen games (./install.sh rebuilds it)')
+	elif extra:
 		summary['Runtime'] += ', above-fullscreen patch in place though turned off'
 		report.flag('The patched Wine still keeps the pet above fullscreen games though --no-above-fullscreen turned that off (./install.sh rebuilds it)')
 
@@ -986,10 +997,16 @@ def window_manager(report):
 		]
 		pin_script = bridge_constant('PIN_SCRIPT_NAME')
 		if pin_script:
-			loaded = run('busctl', '--user', '--json=short', 'call', 'org.kde.KWin', '/Scripting', 'org.kde.kwin.Scripting', 'isScriptLoaded', '--', 's', pin_script)
-			if loaded:
-				report.pin_script = 'true' in loaded
+			report.pin_script = kwin_script_loaded(pin_script)
 			lines.append(f'KWin script {pin_script}: {"unknown" if report.pin_script is None else "loaded" if report.pin_script else "not loaded"}')
+		front_script = bridge_constant('FRONT_SCRIPT_NAME')
+		if front_script:
+			loaded = kwin_script_loaded(front_script)
+			lines.append(f'KWin script {front_script}: {"unknown" if loaded is None else "loaded" if loaded else "not loaded"}')
+			poll = bridge_argument(report, '--fullscreen-poll')
+			wanted = report.bridge and '--no-front-script' not in report.bridge.argv and (poll is None or float(poll) > 0)
+			if loaded is False and wanted:
+				report.flag('The KWin script that tells the bridge which window is in front isn\'t loaded, so fullscreen Wayland games won\'t start game mode')
 		exclusions = kwinrc.get('Round-Corners', {}).get('Exclusions')
 		if exclusions is not None:
 			lines.append(f'Rounded Corners exclusions: {exclusions}')

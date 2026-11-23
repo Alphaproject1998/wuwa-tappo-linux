@@ -23,6 +23,10 @@ ABOVE_FULLSCREEN_FILE = BUILD_DIR / 'above-fullscreen'
 PIN_SCRIPT = Path(__file__).resolve().parent / 'pin-copy.js'
 PIN_SCRIPT_NAME = 'tappo-bridge-copy'
 COPY_ROLE = b'tappo-bridge-copy'
+FRONT_SCRIPT = Path(__file__).resolve().parent / 'front-window.js'
+FRONT_SCRIPT_NAME = 'tappo-bridge-front'
+BUS_NAME = 'io.github.alphaproject1998.TappoBridge'
+SD_BUS_LIBRARIES = ('libsystemd.so.0', 'libelogind.so.0')
 
 LEFT_HAND_KEYS = {
 	ecodes.KEY_ESC, ecodes.KEY_F1, ecodes.KEY_F2, ecodes.KEY_F3, ecodes.KEY_F4, ecodes.KEY_F5, ecodes.KEY_F6,
@@ -105,6 +109,9 @@ SUBSTRUCTURE_MASKS = (1 << 19) | (1 << 20)
 X_SUCCESS = 0
 ATOM_NAMES = ('WM_STATE', '_NET_WM_STATE', '_NET_WM_STATE_FULLSCREEN', '_NET_WM_PID')
 
+XA_ATOM = 4
+PROP_MODE_REPLACE = 0
+
 CW_BACK_PIXEL = 1 << 1
 CW_BORDER_PIXEL = 1 << 3
 CW_EVENT_MASK = 1 << 11
@@ -139,6 +146,7 @@ MIRROR_ATOM_NAMES = (
 X_ERROR_HANDLER = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
 # Xlib keeps one error handler per process, so it has to outlive every connection.
 IGNORE_X_ERRORS = X_ERROR_HANDLER(lambda display, error: 0)
+SD_BUS_MESSAGE_HANDLER = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)
 
 
 class XRectangle(ctypes.Structure):
@@ -679,6 +687,10 @@ class XDisplay:
 		self.class_hint = bind(x11, 'XGetClassHint', ctypes.c_int, pointer, window, pointer)
 		self.free = bind(x11, 'XFree', ctypes.c_int, pointer)
 		self.delete_property = bind(x11, 'XDeleteProperty', ctypes.c_int, pointer, window, ctypes.c_ulong)
+		self.change_property = bind(
+			x11, 'XChangeProperty', ctypes.c_int, pointer, window, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_int,
+			ctypes.c_int, pointer, ctypes.c_int,
+		)
 		self.shape_rectangles = bind(
 			xext, 'XShapeGetRectangles', ctypes.POINTER(XRectangle), pointer, window, ctypes.c_int, pointer, pointer,
 		)
@@ -819,6 +831,27 @@ class XDisplay:
 		for window in windows:
 			if self.window_class(window) == owner_class and self.property_values(window, 'XdndAware') is not None:
 				self.delete_property(self.display, window, self.atom('XdndAware'))
+		self.flush(self.display)
+
+	def remove_take_focus(self, owner_class):
+		# Windows never activates a WS_EX_NOACTIVATE window on a click, but KWin does whenever WM_TAKE_FOCUS is offered, Wine's input hint being False.
+		# Only the click layer, which the stage owns: skip pager would catch the panels too, as Wine sets it on any window whose taskbar tab Tappo removes.
+		take_focus = self.atom('WM_TAKE_FOCUS')
+		# skip_pager = self.atom('_NET_WM_STATE_SKIP_PAGER')
+		for window in self.property_values(self.root, '_NET_CLIENT_LIST', 4096) or []:
+			if self.window_class(window) != owner_class:
+				continue
+			# if skip_pager not in (self.property_values(window, '_NET_WM_STATE') or []):
+			# 	continue
+			owner = (self.property_values(window, 'WM_TRANSIENT_FOR') or [None])[0]
+			if not owner or self.window_class(owner) != owner_class or self.text(owner, '_NET_WM_NAME') != STAGE_TITLE:
+				continue
+			protocols = self.property_values(window, 'WM_PROTOCOLS')
+			if not protocols or take_focus not in protocols:
+				continue
+			kept = [protocol for protocol in protocols if protocol != take_focus]
+			data = (ctypes.c_ulong * len(kept))(*kept)
+			self.change_property(self.display, window, self.atom('WM_PROTOCOLS'), XA_ATOM, 32, PROP_MODE_REPLACE, data, len(kept))
 		self.flush(self.display)
 
 	def holds(self, code):
@@ -962,6 +995,76 @@ class XDisplay:
 		]
 		self.free_monitors(monitors)
 		return screens
+
+
+def sd_bus_check(step, result):
+	if result < 0:
+		raise OSError(-result, f'{step}: {os.strerror(-result)}')
+	return result
+
+
+class FrontBus:
+	# A KWin script can only report back with a D-Bus call, so the bridge owns a name for front-window.js to call.
+	def __init__(self, on_front):
+		for library in SD_BUS_LIBRARIES:
+			try:
+				sd = ctypes.CDLL(library)
+				break
+			except OSError:
+				continue
+		else:
+			raise OSError(f'no sd-bus library ({" or ".join(SD_BUS_LIBRARIES)})')
+		pointer = ctypes.c_void_p
+
+		open_user = bind(sd, 'sd_bus_open_user', ctypes.c_int, pointer)
+		request_name = bind(sd, 'sd_bus_request_name', ctypes.c_int, pointer, ctypes.c_char_p, ctypes.c_uint64)
+		add_filter = bind(sd, 'sd_bus_add_filter', ctypes.c_int, pointer, pointer, SD_BUS_MESSAGE_HANDLER, pointer)
+		get_fd = bind(sd, 'sd_bus_get_fd', ctypes.c_int, pointer)
+		self.process_bus = bind(sd, 'sd_bus_process', ctypes.c_int, pointer, pointer)
+		self.flush_bus = bind(sd, 'sd_bus_flush', ctypes.c_int, pointer)
+		self.close_bus = bind(sd, 'sd_bus_flush_close_unref', pointer, pointer)
+		self.is_method_call = bind(sd, 'sd_bus_message_is_method_call', ctypes.c_int, pointer, ctypes.c_char_p, ctypes.c_char_p)
+		self.read_basic = bind(sd, 'sd_bus_message_read_basic', ctypes.c_int, pointer, ctypes.c_char, pointer)
+		self.reply = bind(sd, 'sd_bus_reply_method_return', ctypes.c_int, pointer, ctypes.c_char_p)
+
+		self.on_front = on_front
+		self.handler = SD_BUS_MESSAGE_HANDLER(self.filter)
+		self.bus = ctypes.c_void_p()
+		sd_bus_check('connecting to the session bus', open_user(ctypes.byref(self.bus)))
+		try:
+			sd_bus_check(f'taking {BUS_NAME}', request_name(self.bus, BUS_NAME.encode(), 0))
+			sd_bus_check('listening on the session bus', add_filter(self.bus, None, self.handler, None))
+			self.fd = sd_bus_check('reading the session bus', get_fd(self.bus))
+		except OSError:
+			self.close()
+			raise
+
+	def fileno(self):
+		return self.fd
+
+	def filter(self, message, userdata, error):
+		if self.is_method_call(message, BUS_NAME.encode(), b'Front') <= 0:
+			return 0
+		text = ctypes.c_char_p()
+		if self.read_basic(message, b's', ctypes.byref(text)) >= 0 and text.value is not None:
+			self.on_front(text.value)
+		self.reply(message, None)
+		return 1
+
+	def process(self):
+		while True:
+			result = self.process_bus(self.bus, None)
+			if result < 0:
+				return False
+			if not result:
+				break
+		self.flush_bus(self.bus)
+		return True
+
+	def close(self):
+		if self.bus:
+			self.close_bus(self.bus)
+			self.bus = ctypes.c_void_p()
 
 
 class Mirror:
@@ -1423,7 +1526,9 @@ class Session:
 		self.fullscreen_watcher = None
 		self.mirror = None
 		self.mirror_watcher = None
-		self.pinned = False
+		self.scripts = []
+		self.bus = None
+		self.front = None
 		self.last_focus = None
 		self.stand_in = False
 		self.covering = False
@@ -1447,6 +1552,8 @@ class Session:
 				if self.options.cursor_poll > 0:
 					self.watcher = asyncio.create_task(self.watch_pointer())
 				if self.options.fullscreen_poll > 0:
+					if not self.options.no_front_script:
+						await self.watch_front()
 					self.fullscreen_watcher = asyncio.create_task(self.watch_fullscreen())
 		if self.options.mirror_poll > 0 and not runtime_above_fullscreen():
 			log('the runtime leaves the pet to the window manager, so it needs no taskbar copy')
@@ -1474,8 +1581,12 @@ class Session:
 		if self.mirror:
 			asyncio.get_running_loop().remove_reader(self.mirror.fileno())
 			self.mirror.close()
-		if self.pinned:
-			await kwin_scripting('unloadScript', 's', PIN_SCRIPT_NAME)
+		# if self.pinned:
+		# 	await kwin_scripting('unloadScript', 's', PIN_SCRIPT_NAME)
+		for name in self.scripts:
+			await kwin_scripting('unloadScript', 's', name)
+		if self.bus:
+			self.close_bus()
 		if self.helper and self.helper.returncode is None:
 			self.helper.stdin.close()
 			try:
@@ -1483,42 +1594,80 @@ class Session:
 			except asyncio.TimeoutError:
 				self.helper.kill()
 
-	async def pin_copies(self):
+	async def load_kwin_script(self, script, name):
 		# Not a failure elsewhere, which report.py would flag as a broken KWin.
 		running, _ = await bus_call(
 			'org.freedesktop.DBus', '/org/freedesktop/DBus', 'org.freedesktop.DBus', 'NameHasOwner', 's', 'org.kde.KWin',
 		)
 		if running is False:
-			log(f'KWin isn\'t running, so {PIN_SCRIPT.name} stays unloaded')
-			return
-		loaded, error = await kwin_scripting('isScriptLoaded', 's', PIN_SCRIPT_NAME)
+			log(f'KWin isn\'t running, so {script.name} stays unloaded')
+			return False
+		loaded, error = await kwin_scripting('isScriptLoaded', 's', name)
 		if error:
-			log(f'not loading {PIN_SCRIPT.name} into KWin: {error}')
-			return
+			log(f'not loading {script.name} into KWin: {error}')
+			return False
 		# A bridge that died leaves its script loaded, and KWin won't load the name twice.
 		if loaded:
-			await kwin_scripting('unloadScript', 's', PIN_SCRIPT_NAME)
+			await kwin_scripting('unloadScript', 's', name)
 			# KWin only lets go of an unloaded script on its next pass through the event loop.
 			for _ in range(20):
-				loaded, error = await kwin_scripting('isScriptLoaded', 's', PIN_SCRIPT_NAME)
+				loaded, error = await kwin_scripting('isScriptLoaded', 's', name)
 				if not loaded:
 					break
 				await asyncio.sleep(0.05)
-		identifier, error = await kwin_scripting('loadScript', 'ss', str(PIN_SCRIPT), PIN_SCRIPT_NAME)
+		identifier, error = await kwin_scripting('loadScript', 'ss', str(script), name)
 		if error or identifier is None or identifier < 0:
-			log(f'KWin would not load {PIN_SCRIPT.name}: {error or identifier}')
-			return
+			log(f'KWin would not load {script.name}: {error or identifier}')
+			return False
 		# Not Script<id>.run, as ids come from the list's size and can name another script.
 		_, error = await kwin_scripting('start')
-		self.pinned = True
+		self.scripts.append(name)
 		if error:
-			log(f'KWin would not start {PIN_SCRIPT.name}: {error}')
+			log(f'KWin would not start {script.name}: {error}')
+			return False
+		return True
+
+	async def pin_copies(self):
+		if not await self.load_kwin_script(PIN_SCRIPT, PIN_SCRIPT_NAME):
 			return
 		self.mirror.scripted = True
 		if self.mirror.stage:
 			self.mirror.update_cover()
 			# self.mirror.flush(self.mirror.display)
 			self.mirror.process()
+
+	async def watch_front(self):
+		try:
+			self.bus = FrontBus(self.front_reported)
+		except OSError as error:
+			log(f'not asking KWin which window is in front, so game mode only sees fullscreen X windows: {error}')
+			return
+		asyncio.get_running_loop().add_reader(self.bus.fileno(), self.read_bus)
+		# Taking the name reads messages into sd-bus's own queue, and those never make the socket readable.
+		self.read_bus()
+		if self.bus and not await self.load_kwin_script(FRONT_SCRIPT, FRONT_SCRIPT_NAME):
+			self.close_bus()
+
+	def read_bus(self):
+		if self.bus.process():
+			return
+		log(f'lost the session bus {FRONT_SCRIPT.name} reports on, so game mode only sees fullscreen X windows now')
+		self.close_bus()
+
+	def close_bus(self):
+		asyncio.get_running_loop().remove_reader(self.bus.fileno())
+		self.bus.close()
+		self.bus = None
+		self.front = None
+
+	def front_reported(self, raw):
+		try:
+			front = json.loads(raw)
+			self.front = (
+				bool(front['fullscreen']), int(front['pid']), str(front['resourceClass']).lower(), str(front['output']),
+			)
+		except (ValueError, KeyError, TypeError) as error:
+			log(f'{FRONT_SCRIPT.name} sent something unreadable ({error}): {raw[:200]!r}')
 
 	async def start_helper(self):
 		arguments = [self.options.wine, str(self.options.helper)]
@@ -1601,7 +1750,7 @@ class Session:
 				left, top, right, bottom = state[2]
 				self.stand_in = self.covering = True
 				await self.send(f'fullscreen {left} {top} {right - left} {bottom - top}')
-			elif state[0] == 'prefix' and self.stand_in:
+			elif state[0] == 'prefix' and self.stand_in and state[1]:
 				await self.send(f'focus {state[1]:x}')
 			elif state[0] == 'windowed' and self.covering:
 				self.covering = False
@@ -1614,11 +1763,13 @@ class Session:
 			await asyncio.sleep(self.options.mirror_poll)
 
 	def focus_state(self):
+		if self.front:
+			return self.front_state()
 		window = self.x.focused_client()
 		if not window:
 			return ('windowed',)
 		# Wine already tracks focus for its own windows, so for those the stand-in only has to get out of the way.
-		if self.x.window_class(window) == self.owner_class or self.in_prefix(self.x.pid(window)):
+		if self.is_ours(window):
 			return ('prefix', window)
 		if not self.x.is_fullscreen(window):
 			return ('windowed',)
@@ -1627,6 +1778,21 @@ class Session:
 		if not screens:
 			return ('windowed',)
 		return ('fullscreen', window, max(screens, key=lambda screen: overlap(area, screen)))
+
+	def front_state(self):
+		fullscreen, pid, window_class, output = self.front
+		if window_class == self.owner_class or self.in_prefix(pid):
+			# KWin can say so before Xwayland moves its focus, and the handoff needs Tappo's X window.
+			window = self.x.focused_client()
+			return ('prefix', window if window and self.is_ours(window) else None)
+		if not fullscreen:
+			return ('windowed',)
+		# By name rather than KWin's geometry, which is in logical pixels and stops matching Xwayland's once a screen is scaled.
+		screen = dict(self.x.named_screens()).get(output)
+		return ('fullscreen', None, screen) if screen else ('windowed',)
+
+	def is_ours(self, window):
+		return self.x.window_class(window) == self.owner_class or self.in_prefix(self.x.pid(window))
 
 	def in_prefix(self, pid):
 		prefix = pid and wine_prefix_of(pid)
@@ -1795,6 +1961,8 @@ async def run(options):
 			await keeper.check(session)
 		if session and session.x and not options.keep_drop_targets:
 			session.x.remove_drop_targets(session.owner_class)
+		if session and session.x and not options.keep_take_focus:
+			session.x.remove_take_focus(session.owner_class)
 
 		try:
 			await asyncio.wait_for(stopping.wait(), options.poll)
@@ -1893,8 +2061,13 @@ def parse_options():
 	)
 	parser.add_argument(
 		'--fullscreen-poll', type=float, default=0.5,
-		help='seconds between checks for a fullscreen X window having the keyboard, which the helper then stands in for, '
+		help='seconds between checks for a fullscreen window in front, which the helper then stands in for, '
 		'so the app\'s "Enter Game Mode in Fullscreen" can see it; 0 turns this off',
+	)
+	parser.add_argument(
+		'--no-front-script', action='store_true',
+		help='don\'t load front-window.js into KWin, which says which window is in front; without it, only fullscreen '
+		'X windows with the keyboard count, so fullscreen Wayland games never put the app in game mode',
 	)
 	parser.add_argument(
 		'--mirror-poll', type=float, default=1.0,
@@ -1915,6 +2088,11 @@ def parse_options():
 	parser.add_argument(
 		'--keep-drop-targets', action='store_true',
 		help='leave the app\'s windows as drag and drop targets; dragging image data over one can then stop the pet taking clicks until the app restarts',
+	)
+	parser.add_argument(
+		'--keep-take-focus', action='store_true',
+		help='leave WM_TAKE_FOCUS on the pet\'s click layer, which the window manager handles on a --no-above-fullscreen build; '
+		'a click on the pet then takes the keyboard off the app in use, which Windows never does',
 	)
 	parser.add_argument('--poll', type=float, default=2.0, help='seconds between checks for the app')
 	parser.add_argument(
