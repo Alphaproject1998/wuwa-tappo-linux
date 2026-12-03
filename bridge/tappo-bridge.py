@@ -2,9 +2,11 @@
 import argparse
 import asyncio
 import ctypes
+import importlib.util
 import json
 import os
 import re
+import shutil
 import string
 import signal
 import sys
@@ -18,8 +20,15 @@ PR_SET_NAME = 15
 
 BUILD_DIR = Path(__file__).resolve().parent.parent / 'build'
 DEFAULT_HELPER = BUILD_DIR / 'tappo-input.exe.so'
+DEFAULT_MENU_LIBRARY = BUILD_DIR / 'tappo-menu.dll'
 DEFAULT_WINE = BUILD_DIR / 'wine-runtime' / 'bin' / 'wine'
 ABOVE_FULLSCREEN_FILE = BUILD_DIR / 'above-fullscreen'
+WINEX11 = BUILD_DIR / 'wine-runtime' / 'lib' / 'wine' / 'x86_64-unix' / 'winex11.so'
+SETTINGS_PARSER = Path(__file__).resolve().parent.parent / 'settings' / 'tappo-settings.py'
+WIRING = ('prefix', 'process_name', 'helper', 'wine', 'menu_library')
+SETTINGS_ENTRY = Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local' / 'share') / 'applications' / 'wuwa-tappo-settings.desktop'
+# Filled in after parsing, so a repeatable option given on the command line replaces them instead of adding to them.
+LATER_DEFAULTS = {'ignore': ['Yubico']}
 PIN_SCRIPT = Path(__file__).resolve().parent / 'pin-copy.js'
 PIN_SCRIPT_NAME = 'tappo-bridge-copy'
 COPY_ROLE = b'tappo-bridge-copy'
@@ -265,6 +274,12 @@ async def bus_call(service, path, interface, method, signature='', *arguments):
 
 
 def runtime_above_fullscreen():
+	# Not the setting, which can change while Tappo runs: tappo-launch only moves the link while nothing in the prefix has the library loaded.
+	try:
+		return not os.readlink(WINEX11).endswith('.below')
+	except OSError:
+		pass
+	# A runtime from before both builds, until ./install.sh rebuilds it.
 	try:
 		return ABOVE_FULLSCREEN_FILE.read_text().strip() != 'no'
 	except OSError:
@@ -1511,11 +1526,13 @@ class Mirror:
 
 
 class Session:
-	def __init__(self, options, prefix):
+	def __init__(self, options, pid, prefix):
 		self.options = options
+		self.pid = pid
 		self.prefix = prefix
 		self.owner_class = options.process_name.lower()
 		self.helper = None
+		self.helper_reader = None
 		self.readers = {}
 		self.pressed = {}
 		self.held = set()
@@ -1570,7 +1587,8 @@ class Session:
 
 	async def stop(self):
 		self.scanner.cancel()
-		for watcher in (self.watcher, self.fullscreen_watcher, self.mirror_watcher):
+		# for watcher in (self.watcher, self.fullscreen_watcher, self.mirror_watcher):
+		for watcher in (self.watcher, self.fullscreen_watcher, self.mirror_watcher, self.helper_reader):
 			if watcher:
 				watcher.cancel()
 		for reader in self.readers.values():
@@ -1675,15 +1693,66 @@ class Session:
 			arguments.append('--hardware')
 		if self.options.verbose:
 			arguments.append('--verbose')
+		# self.helper = await asyncio.create_subprocess_exec(
+		# 	*arguments,
+		# 	stdin=asyncio.subprocess.PIPE,
+		# 	stdout=asyncio.subprocess.DEVNULL,
+		# 	env={**os.environ, 'WINEPREFIX': self.prefix, 'WINEDEBUG': os.environ.get('WINEDEBUG', '-all')},
+		# )
 		self.helper = await asyncio.create_subprocess_exec(
 			*arguments,
 			stdin=asyncio.subprocess.PIPE,
-			stdout=asyncio.subprocess.DEVNULL,
+			stdout=asyncio.subprocess.PIPE,
 			env={**os.environ, 'WINEPREFIX': self.prefix, 'WINEDEBUG': os.environ.get('WINEDEBUG', '-all')},
 		)
 		self.last_focus = None
 		self.stand_in = self.covering = False
 		log(f'helper started in {self.prefix} (pid {self.helper.pid})')
+		if self.helper_reader:
+			self.helper_reader.cancel()
+		self.helper_reader = asyncio.create_task(self.read_helper(self.helper))
+		if not self.options.no_menu_item:
+			self.add_menu_item()
+
+	def add_menu_item(self):
+		# Tappo keeps the library under the name it first loaded, so it's given the build's own name, never the link's.
+		library = self.options.menu_library.resolve()
+		if not library.is_file():
+			log(f'not adding {self.options.menu_item_label} to Tappo\'s menus: {library} is missing, build it with make')
+			return
+		label = ' '.join(self.options.menu_item_label.split())
+		# Written straight to the pipe rather than through send(), which would start a helper that died at once again, and come back here.
+		self.helper.stdin.write(f'menu\t{self.options.process_name}\t{library}\t{label}\n'.encode())
+
+	async def read_helper(self, helper):
+		async for line in helper.stdout:
+			if line.strip() == b'menu':
+				await self.open_settings()
+
+	async def open_settings(self):
+		log(f'{self.options.menu_item_label} chosen in Tappo\'s menu, opening the settings window')
+		# Started from here directly, the window would be part of the bridge's service, and the restart its own Apply asks for would close it.
+		if shutil.which('kstart') and SETTINGS_ENTRY.exists():
+			command = ['kstart', '--application', SETTINGS_ENTRY.stem]
+		else:
+			# A scope would stay this process's child with its stderr on a pipe that a bridge restart breaks, so it runs as a service of its own.
+			command = [
+				'systemd-run', '--user', '--collect', '--quiet', '--service-type=exec', sys.executable, '-I', str(SETTINGS_PARSER), 'window',
+			]
+		try:
+			process = await asyncio.create_subprocess_exec(
+				*command, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+			)
+		except OSError as error:
+			log(f'couldn\'t open the settings window: {error}')
+			return
+		asyncio.create_task(self.report_settings_exit(process, command[0]))
+
+	async def report_settings_exit(self, process, name):
+		_, error = await process.communicate()
+		if process.returncode:
+			detail = error.decode(errors='replace').strip().splitlines()
+			log(f'{name} couldn\'t open the settings window: {detail[-1] if detail else f"exit status {process.returncode}"}')
 
 	async def scan_devices(self):
 		while True:
@@ -1799,13 +1868,29 @@ class Session:
 		return bool(prefix) and Path(prefix).resolve() == Path(self.prefix).resolve()
 
 	async def read_device(self, path, device):
+		# evdev's async_read_loop can have a batch callback queued when the task is cancelled, and it then reads the closed device and sets a result on the cancelled future.
+		# That logged an InvalidStateError traceback on most stops, which report.py took for a crash.
+		loop = asyncio.get_running_loop()
+		readable = asyncio.Event()
+		loop.add_reader(device.fd, readable.set)
 		try:
-			async for event in device.async_read_loop():
-				if event.type == ecodes.EV_KEY and event.value in (0, 1):
-					await self.forward(event.code, event.value == 1)
+			# async for event in device.async_read_loop():
+			# 	if event.type == ecodes.EV_KEY and event.value in (0, 1):
+			# 		await self.forward(event.code, event.value == 1)
+			while True:
+				await readable.wait()
+				readable.clear()
+				try:
+					events = list(device.read())
+				except BlockingIOError:
+					continue
+				for event in events:
+					if event.type == ecodes.EV_KEY and event.value in (0, 1):
+						await self.forward(event.code, event.value == 1)
 		except OSError:
 			log(f'lost {device.name} ({path})')
 		finally:
+			loop.remove_reader(device.fd)
 			device.close()
 			self.readers.pop(path, None)
 
@@ -1933,13 +2018,29 @@ async def run(options):
 	for signal_number in (signal.SIGINT, signal.SIGTERM):
 		loop.add_signal_handler(signal_number, stopping.set)
 
+	async def end_session():
+		nonlocal session, missing_since
+		if notice:
+			await notice.check(None)
+		if keeper:
+			await keeper.check(None)
+		await session.stop()
+		session = None
+		missing_since = None
+
 	while not stopping.is_set():
 		app = find_app(options.process_name, options.prefix)
+
+		# Tappo's own Restart and its updater bring it back within --grace, and the old session's windows and helper state belong to the Tappo that quit.
+		if app and session and app[0] != session.pid:
+			log(f'{options.process_name} restarted (pid {app[0]}), starting bridge again')
+			await end_session()
 
 		if app and not session:
 			pid, prefix = app
 			log(f'{options.process_name} running (pid {pid}), starting bridge')
-			session = Session(options, prefix)
+			# session = Session(options, prefix)
+			session = Session(options, pid, prefix)
 			await session.start()
 		elif app:
 			missing_since = None
@@ -1947,13 +2048,7 @@ async def run(options):
 			missing_since = missing_since or loop.time()
 			if loop.time() - missing_since >= options.grace:
 				log(f'{options.process_name} gone, stopping bridge')
-				if notice:
-					await notice.check(None)
-				if keeper:
-					await keeper.check(None)
-				await session.stop()
-				session = None
-				missing_since = None
+				await end_session()
 
 		if notice:
 			await notice.check(session)
@@ -1975,6 +2070,89 @@ async def run(options):
 		await keeper.check(None)
 	if session:
 		await session.stop()
+
+
+def option_settings(parser):
+	for action in parser._actions:
+		if not action.option_strings or action.dest in WIRING or isinstance(action, (argparse._HelpAction, DumpOptions)):
+			continue
+		name = action.option_strings[-1][2:]
+		boolean = isinstance(action, argparse._StoreTrueAction)
+		inverted = boolean and name.startswith('no-')
+		yield (name[3:] if inverted else name), action, boolean, inverted
+
+
+def option_kind(action, boolean):
+	if boolean:
+		return 'bool'
+	if isinstance(action, argparse._AppendAction):
+		return 'list'
+	if action.choices:
+		return 'choice'
+	return {float: 'number', int: 'integer'}.get(action.type, 'text')
+
+
+class DumpOptions(argparse.Action):
+	def __init__(self, option_strings, dest, built_in, **kwargs):
+		super().__init__(option_strings, dest, nargs=0, default=argparse.SUPPRESS, **kwargs)
+		self.built_in = built_in
+
+	def __call__(self, parser, namespace, values, option_string=None):
+		options = []
+		for key, action, boolean, inverted in option_settings(parser):
+			default = LATER_DEFAULTS.get(action.dest, self.built_in[action.dest])
+			options.append({
+				'key': key, 'flag': action.option_strings[-1], 'kind': option_kind(action, boolean),
+				'choices': list(action.choices or ()), 'default': (not default) if inverted else default,
+				'inverted': inverted, 'help': action.help,
+			})
+		print(json.dumps(options))
+		parser.exit()
+
+
+def load_settings_parser():
+	# Under python3 -I nothing is importable from the checkout, so it's loaded by path, the way report.py loads the patcher.
+	spec = importlib.util.spec_from_file_location('tappo_settings', SETTINGS_PARSER)
+	module = importlib.util.module_from_spec(spec)
+	spec.loader.exec_module(module)
+	return module
+
+
+def apply_settings(parser):
+	# The file only moves argparse's defaults, so the unit's own flags still win.
+	try:
+		settings = load_settings_parser()
+	except OSError as error:
+		log(f'not reading the settings file: {error}')
+		return {}
+	values, problems = settings.load()
+	for problem in problems:
+		log(problem)
+	later, used = {}, []
+	for key, action, boolean, inverted in option_settings(parser):
+		if key not in values:
+			continue
+		raw = values[key]
+		try:
+			if boolean:
+				value = settings.boolean(raw) != inverted
+			elif isinstance(action, argparse._AppendAction):
+				value = settings.text_list(raw)
+			else:
+				value = action.type(raw) if action.type else raw
+				if action.choices and value not in action.choices:
+					raise ValueError(f'has to be one of {", ".join(action.choices)}')
+		except ValueError as error:
+			log(f'ignoring {key} = {raw} in {settings.SETTINGS_FILE}: {error}')
+			continue
+		if isinstance(action, argparse._AppendAction):
+			later[action.dest] = value
+		else:
+			parser.set_defaults(**{action.dest: value})
+		used.append(f'{key} = {raw}')
+	if used:
+		log(f'from {settings.SETTINGS_FILE}: {", ".join(used)}')
+	return later
 
 
 def parse_options():
@@ -2029,6 +2207,18 @@ def parse_options():
 	parser.add_argument(
 		'--no-menu-close', action='store_true',
 		help='leave the app\'s menus open on a click outside them, which then never close for a click on a Wayland window',
+	)
+	parser.add_argument(
+		'--no-menu-item', action='store_true',
+		help='leave the app\'s tray and pet menus as they are, without the item that opens these settings',
+	)
+	parser.add_argument(
+		'--menu-item-label', default='Linux Settings',
+		help='the label of that item, which stays as written whatever language the app\'s own items are in',
+	)
+	parser.add_argument(
+		'--menu-library', type=Path, default=DEFAULT_MENU_LIBRARY,
+		help='path to tappo-menu.dll, which the helper has Wine load into the app to add that item',
 	)
 	parser.add_argument(
 		'--update-notice', choices=('critical', 'normal', 'off'), default='critical',
@@ -2100,10 +2290,20 @@ def parse_options():
 		help='seconds the app may be gone before the bridge stops, long enough for a restart from the tray or an update',
 	)
 	parser.add_argument('--verbose', action='store_true', help='log every injected key from the helper')
+	built_in = {}
+	parser.add_argument(
+		'--dump-options', action=DumpOptions, built_in=built_in,
+		help='print the options tappo-settings can change, with their built-in defaults, as JSON',
+	)
+	built_in.update((action.dest, action.default) for action in parser._actions)
+	later = apply_settings(parser)
 	options = parser.parse_args()
 
-	if options.ignore is None:
-		options.ignore = ['Yubico']
+	# if options.ignore is None:
+	# 	options.ignore = ['Yubico']
+	for dest, value in {**LATER_DEFAULTS, **later}.items():
+		if getattr(options, dest) is None:
+			setattr(options, dest, value)
 	if not options.helper.exists():
 		parser.error(f'helper not found at {options.helper}, build it with make')
 	return options

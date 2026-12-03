@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 project=$(dirname "$(dirname "$(realpath "$0")")")
 runtime="$project/build/wine-runtime"
-timeout="${TAPPO_QUIT_TIMEOUT:-15}"
+# timeout="${TAPPO_QUIT_TIMEOUT:-15}"
 
 [ -x "$runtime/bin/wine" ] || exit 1
+
+# The 15 stays as a fallback, since without a timeout every logout would kill Tappo instead of letting it save.
+settings=$(python3 -I "$project/settings/tappo-settings.py" shell) && eval "$settings"
+timeout="${TAPPO_QUIT_TIMEOUT:-${tappo_quit_timeout:-15}}"
 
 for pid in $(pgrep -u "$UID" -f '\\WuwaTappo\.exe( |$)'); do
 	prefix=$(tr '\0' '\n' < "/proc/$pid/environ" 2> /dev/null | sed -n 's/^WINEPREFIX=//p')

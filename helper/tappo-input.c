@@ -7,8 +7,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "tappo-menu.h"
 
 #define STAND_IN_CLASS "TappoFullscreenStandIn"
+#define MENU_SCAN_MS 2000
 
 enum {
 	WM_STAND_IN_COVER = WM_APP + 1,
@@ -32,6 +34,13 @@ static BOOL hardware;
 static HWND stand_in;
 static struct process processes[256];
 static int process_count;
+static HWND menu_window;
+static WCHAR menu_process[64];
+static WCHAR menu_label[128];
+static HMODULE menu_module;
+static HOOKPROC menu_call, menu_filter;
+static DWORD menu_threads[32];
+static int menu_thread_count;
 
 static void send_key(WORD vk, WORD scan, BOOL extended, BOOL down, BOOL as_hardware)
 {
@@ -194,6 +203,138 @@ static void cover_screen(int root_x, int root_y, int width, int height)
 	if (verbose) fprintf(stderr, "covering %d,%d %dx%d\n", x, y, width, height);
 }
 
+struct thread_search {
+	DWORD pids[8];
+	int pid_count;
+	DWORD tids[32];
+	int tid_count;
+};
+
+static BOOL CALLBACK collect_thread(HWND hwnd, LPARAM lparam)
+{
+	struct thread_search *search = (struct thread_search *)lparam;
+	DWORD pid, tid = GetWindowThreadProcessId(hwnd, &pid);
+	int i;
+
+	for (i = 0; i < search->pid_count && search->pids[i] != pid; i++);
+	if (i == search->pid_count) return TRUE;
+	for (i = 0; i < search->tid_count && search->tids[i] != tid; i++);
+	if (i == search->tid_count && search->tid_count < ARRAYSIZE(search->tids)) search->tids[search->tid_count++] = tid;
+	return TRUE;
+}
+
+static void hook_menus(void)
+{
+	struct thread_search search = {0};
+	PROCESSENTRY32W entry;
+	HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+	HHOOK call, filter;
+	BOOL more;
+	int i, j;
+
+	if (snapshot == INVALID_HANDLE_VALUE) return;
+	entry.dwSize = sizeof(entry);
+	for (more = Process32FirstW(snapshot, &entry); more; more = Process32NextW(snapshot, &entry)) {
+		if (!lstrcmpiW(entry.szExeFile, menu_process) && search.pid_count < ARRAYSIZE(search.pids)) {
+			search.pids[search.pid_count++] = entry.th32ProcessID;
+		}
+	}
+	CloseHandle(snapshot);
+	if (!search.pid_count) return;
+	EnumWindows(collect_thread, (LPARAM)&search);
+
+	for (i = 0; i < search.tid_count; i++) {
+		for (j = 0; j < menu_thread_count && menu_threads[j] != search.tids[i]; j++);
+		if (j < menu_thread_count || menu_thread_count == ARRAYSIZE(menu_threads)) continue;
+		// A hook with a module is called inside the hooked thread's own process, and Wine loads the module there for it.
+		call = SetWindowsHookExW(WH_CALLWNDPROC, menu_call, menu_module, search.tids[i]);
+		filter = call ? SetWindowsHookExW(WH_MSGFILTER, menu_filter, menu_module, search.tids[i]) : NULL;
+		if (!filter) {
+			if (call) UnhookWindowsHookEx(call);
+			fprintf(stderr, "hooking thread %04x's menus failed: %u\n", (unsigned)search.tids[i], (unsigned)GetLastError());
+			continue;
+		}
+		menu_threads[menu_thread_count++] = search.tids[i];
+		fprintf(stderr, "adding an item to the menus of thread %04x\n", (unsigned)search.tids[i]);
+	}
+}
+
+static LRESULT CALLBACK menu_proc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam)
+{
+	switch (message) {
+	case WM_TIMER:
+		hook_menus();
+		return 0;
+	case WM_MENU_CHOSEN:
+		printf("menu\n");
+		fflush(stdout);
+		if (verbose) fprintf(stderr, "menu item chosen\n");
+		return 0;
+	}
+	return DefWindowProcW(hwnd, message, wparam, lparam);
+}
+
+static DWORD WINAPI menu_thread(void *ready)
+{
+	WNDCLASSW window_class = {0};
+	MSG message;
+
+	window_class.lpfnWndProc = menu_proc;
+	window_class.hInstance = GetModuleHandleW(NULL);
+	window_class.lpszClassName = MENU_HELPER_CLASS;
+	RegisterClassW(&window_class);
+	menu_window = CreateWindowExW(
+		0, MENU_HELPER_CLASS, menu_label, 0, 0, 0, 0, 0, HWND_MESSAGE, NULL, window_class.hInstance, NULL
+	);
+	SetEvent(ready);
+	if (!menu_window) return 1;
+	hook_menus();
+	SetTimer(menu_window, 1, MENU_SCAN_MS, NULL);
+	while (GetMessageW(&message, NULL, 0, 0) > 0) DispatchMessageW(&message);
+	return 0;
+}
+
+static void add_menu_item(char *line)
+{
+	char *process = line, *library, *label;
+	WCHAR *dos_name;
+	HANDLE ready, thread;
+
+	line[strcspn(line, "\n")] = 0;
+	if (!(library = strchr(process, '\t')) || !(label = strchr(library + 1, '\t'))) {
+		fprintf(stderr, "ignored a menu line without a process, library and label\n");
+		return;
+	}
+	*library++ = 0;
+	*label++ = 0;
+	MultiByteToWideChar(CP_UTF8, 0, label, -1, menu_label, ARRAYSIZE(menu_label));
+	if (menu_window) {
+		SetWindowTextW(menu_window, menu_label);
+		return;
+	}
+	MultiByteToWideChar(CP_UTF8, 0, process, -1, menu_process, ARRAYSIZE(menu_process));
+	if (!(dos_name = wine_get_dos_file_name(library)) || !(menu_module = LoadLibraryW(dos_name))) {
+		fprintf(stderr, "loading %s failed: %u\n", library, (unsigned)GetLastError());
+		HeapFree(GetProcessHeap(), 0, dos_name);
+		return;
+	}
+	HeapFree(GetProcessHeap(), 0, dos_name);
+	menu_call = (HOOKPROC)GetProcAddress(menu_module, "tappo_menu_call");
+	menu_filter = (HOOKPROC)GetProcAddress(menu_module, "tappo_menu_filter");
+	if (!menu_call || !menu_filter) {
+		fprintf(stderr, "%s doesn't have the menu hooks\n", library);
+		return;
+	}
+	ready = CreateEventA(NULL, TRUE, FALSE, NULL);
+	thread = CreateThread(NULL, 0, menu_thread, ready, 0, NULL);
+	if (thread) {
+		WaitForSingleObject(ready, INFINITE);
+		CloseHandle(thread);
+	}
+	CloseHandle(ready);
+	if (!menu_window) fprintf(stderr, "creating the menu item's window failed\n");
+}
+
 static void handle_line(char *line)
 {
 	unsigned int vk, scan, extended, down, x_window;
@@ -222,6 +363,10 @@ static void handle_line(char *line)
 	}
 	if (sscanf(line, "focus %x", &x_window) == 1) {
 		if (stand_in) PostMessageA(stand_in, WM_STAND_IN_RELEASE, x_window, 0);
+		return;
+	}
+	if (!strncmp(line, "menu\t", 5)) {
+		add_menu_item(line + 5);
 		return;
 	}
 	fprintf(stderr, "ignored: %s", line);
@@ -340,7 +485,8 @@ static void print_state(void)
 
 int main(int argc, char **argv)
 {
-	char line[128];
+	// char line[128];
+	char line[4096];
 	BOOL state = FALSE;
 	int i;
 

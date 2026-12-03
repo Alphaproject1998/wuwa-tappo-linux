@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Wuwa Tappo Settings
+Comment=The Linux side of Wuwa Tappo: the bridge, the launcher and the desktop entries
+Exec=python3 -I "@PROJECT@/settings/tappo-settings.py" @MODE@
+Icon=wuwa-tappo-settings
+StartupWMClass=wuwa-tappo.settings.qml
+Terminal=@TERMINAL@
+Categories=Game;
+NoDisplay=@NO_DISPLAY@

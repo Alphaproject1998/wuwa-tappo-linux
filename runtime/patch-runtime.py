@@ -1,4 +1,6 @@
 import hashlib
+import os
+import shutil
 import struct
 import sys
 
@@ -645,27 +647,47 @@ def other_build_sites(patch, above_fullscreen=True):
 	return [site for site in other if (site[0], site[2]) not in wanted]
 
 
-def patch_file(path, patch, above_fullscreen):
+def variant_path(path, above_fullscreen):
+	return f'{path}.{"above" if above_fullscreen else "below"}'
+
+
+def apply_sites(path, data, sites):
+	for start, original, replacement in sites:
+		if data[start:start + len(original)] != original:
+			sys.exit(f'{path}: patch site {start:#x} does not match')
+		data[start:start + len(replacement)] = replacement
+
+
+def patch_file(path, patch):
 	data = bytearray(open(path, 'rb').read())
 
 	digest = hashlib.sha256(data).hexdigest()
 	if digest != patch['sha256']:
 		sys.exit(f'unexpected {path} ({digest}), offsets would be wrong')
 
-	for start, original, replacement in patch_sites(patch, above_fullscreen):
-		if data[start:start + len(original)] != original:
-			sys.exit(f'{path}: patch site {start:#x} does not match')
-		data[start:start + len(replacement)] = replacement
+	if 'above_fullscreen' not in patch:
+		apply_sites(path, data, patch['sites'])
+		open(path, 'wb').write(data)
+		return
 
-	open(path, 'wb').write(data)
+	# Both builds sit side by side and tappo-launch points the link at one, so switching costs a Tappo restart rather than a rebuild.
+	for above_fullscreen in (True, False):
+		variant = bytearray(data)
+		apply_sites(path, variant, patch_sites(patch, above_fullscreen))
+		open(variant_path(path, above_fullscreen), 'wb').write(variant)
+		shutil.copymode(path, variant_path(path, above_fullscreen))
+	os.remove(path)
+	os.symlink(os.path.basename(variant_path(path, True)), path)
 
 
 def main():
-	runtime, *flags = sys.argv[1:]
-	above_fullscreen = '--no-above-fullscreen' not in flags
+	# runtime, *flags = sys.argv[1:]
+	# above_fullscreen = '--no-above-fullscreen' not in flags
+	runtime = sys.argv[1]
 	for relative_path, patch in PATCHES.items():
-		patch_file(f'{runtime}/{relative_path}', patch, above_fullscreen)
-	print(f'patched {len(PATCHES)} files in {runtime}{"" if above_fullscreen else ", leaving Tappo to the window manager"}')
+		patch_file(f'{runtime}/{relative_path}', patch)
+	# print(f'patched {len(PATCHES)} files in {runtime}{"" if above_fullscreen else ", leaving Tappo to the window manager"}')
+	print(f'patched {len(PATCHES)} files in {runtime}, with both builds of winex11.so')
 
 
 if __name__ == '__main__':

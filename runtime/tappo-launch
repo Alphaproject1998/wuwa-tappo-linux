@@ -3,23 +3,33 @@ project=$(dirname "$(dirname "$(realpath "$0")")")
 runtime="$project/build/wine-runtime"
 export WINEPREFIX="${WINEPREFIX:-$HOME/Games/wuwa-tappo}"
 
-# With explicit sync on, Xwayland only takes an NVIDIA frame once it has finished rendering, but Wine copies WebView2's frames into Tappo's windows straight away, so the panels always showed the frame before.
-# With it off, NVIDIA's EGL finishes each frame before handing it over.
-# That relies on WebView2 swapping with vsync off, which Wine leaves it at, and on a switch egl-x11 doesn't document.
-export __NV_X11_DISABLE_EXPLICIT_SYNC="${__NV_X11_DISABLE_EXPLICIT_SYNC:-1}"
-
-# NVIDIA's GL driver in WebView2's GPU process mallocs from many threads, and glibc kept what they freed in an arena per thread.
-# With two arenas, the first time the panel opened cost about 270 MB instead of 400 MB.
-export GLIBC_TUNABLES="${GLIBC_TUNABLES:-glibc.malloc.arena_max=2}"
-
-# WebView2's GPU process gets the same dxgi fixme on every frame, 3 million lines in an evening, which buried everything else Wine said.
-export WINEDEBUG="${WINEDEBUG:-fixme-dxgi}"
-
 # Plasma's launcher already sends Tappo's output to the journal, but most others drop it, and report.py looks for it there.
 # A terminal keeps it, for running Tappo by hand.
 if [ -z "$JOURNAL_STREAM" ] && [ ! -t 2 ] && command -v systemd-cat > /dev/null; then
 	exec > >(exec systemd-cat --level-prefix=false -t wuwa-tappo) 2>&1
 fi
+
+# The variables below still win over the settings file when they're set, as they always did over the defaults.
+settings=$(python3 -I "$project/settings/tappo-settings.py" shell) ||
+	notify-send -a "Wuwa Tappo" "Wuwa Tappo" "Its settings couldn't be read, so it's starting with the defaults. tappo-settings show in a terminal says why."
+eval "$settings"
+# The tool's defaults, for when it couldn't be read, or Tappo would start with the dxgi spam back and huge pages on; an empty value set on purpose stays empty.
+: "${tappo_huge_pages=0}" "${tappo_malloc_arenas=2}" "${tappo_wine_debug=fixme-dxgi}"
+
+# With explicit sync on, Xwayland only takes an NVIDIA frame once it has finished rendering, but Wine copies WebView2's frames into Tappo's windows straight away, so the panels always showed the frame before.
+# With it off, NVIDIA's EGL finishes each frame before handing it over.
+# That relies on WebView2 swapping with vsync off, which Wine leaves it at, and on a switch egl-x11 doesn't document.
+# export __NV_X11_DISABLE_EXPLICIT_SYNC="${__NV_X11_DISABLE_EXPLICIT_SYNC:-1}"
+[ "$tappo_explicit_sync" = 1 ] || export __NV_X11_DISABLE_EXPLICIT_SYNC="${__NV_X11_DISABLE_EXPLICIT_SYNC:-1}"
+
+# NVIDIA's GL driver in WebView2's GPU process mallocs from many threads, and glibc kept what they freed in an arena per thread.
+# With two arenas, the first time the panel opened cost about 270 MB instead of 400 MB.
+# export GLIBC_TUNABLES="${GLIBC_TUNABLES:-glibc.malloc.arena_max=2}"
+[ "$tappo_malloc_arenas" = 0 ] || export GLIBC_TUNABLES="${GLIBC_TUNABLES:-glibc.malloc.arena_max=$tappo_malloc_arenas}"
+
+# WebView2's GPU process gets the same dxgi fixme on every frame, 3 million lines in an evening, which buried everything else Wine said.
+# export WINEDEBUG="${WINEDEBUG:-fixme-dxgi}"
+export WINEDEBUG="${WINEDEBUG:-$tappo_wine_debug}"
 
 if [ ! -x "$runtime/bin/wine" ]; then
 	notify-send -a "Wuwa Tappo" -u critical "Wuwa Tappo" "The patched Wine runtime is missing. Run make runtime in $project."
@@ -32,6 +42,11 @@ cd "$WINEPREFIX/drive_c/Program Files/WuwaTappoGlobal" || exit 1
 if ! pgrep -u "$UID" -f '\\WuwaTappo\.exe( |$)' > /dev/null; then
 	"$runtime/bin/wineserver" -k 2> /dev/null
 	"$runtime/bin/wineserver" -w
+	# With the server gone nothing has winex11.so loaded, so no process can be left on the other build, which is also why Tappo's own Restart keeps the one it has.
+	winex11="$runtime/lib/wine/x86_64-unix/winex11.so"
+	if [ -L "$winex11" ] && [ -n "$tappo_winex11" ] && [ "$(readlink "$winex11")" != "$tappo_winex11" ]; then
+		ln -sfn "$tappo_winex11" "$winex11.new" && mv -T "$winex11.new" "$winex11"
+	fi
 	# WebView2 and Tappo both update themselves, and each new msedge.dll or WuwaTappo.exe needs laying out again.
 	python3 -I "$project/runtime/align-pe.py" "$WINEPREFIX"
 	# Wine would start a plain wineserver, which can't be told apart from other prefixes' in a process list.
@@ -42,7 +57,8 @@ launch=("$runtime/bin/wine" 'C:\Program Files\WuwaTappoGlobal\WuwaTappo.exe' "$@
 
 # Windows commits memory a 4 KB page at a time, but with transparent huge pages on, the first touch of any 2 MB stretch Chromium has committed takes all 2 MB, which cost Tappo about 180 MB.
 # PR_SET_THP_DISABLE carries over to every process Wine starts from here.
-if [ "${TAPPO_HUGE_PAGES:-0}" = 0 ]; then
+# if [ "${TAPPO_HUGE_PAGES:-0}" = 0 ]; then
+if [ "${TAPPO_HUGE_PAGES:-$tappo_huge_pages}" = 0 ]; then
 	exec python3 -I -c 'import ctypes, os, sys; ctypes.CDLL(None).prctl(41, 1, 0, 0, 0); os.execv(sys.argv[1], sys.argv[1:])' "${launch[@]}"
 fi
 exec "${launch[@]}"

@@ -23,7 +23,10 @@ from pathlib import Path
 PROJECT = Path(__file__).resolve().parent
 RUNTIME = PROJECT / 'build' / 'wine-runtime'
 HELPER = PROJECT / 'build' / 'tappo-input.exe.so'
+MENU_LIBRARY = PROJECT / 'build' / 'tappo-menu.dll'
 ABOVE_FULLSCREEN_FILE = PROJECT / 'build' / 'above-fullscreen'
+WINEX11 = RUNTIME / 'lib' / 'wine' / 'x86_64-unix' / 'winex11.so'
+SETTINGS_PARSER = PROJECT / 'settings' / 'tappo-settings.py'
 BRIDGE = PROJECT / 'bridge' / 'tappo-bridge.py'
 HOME = Path.home()
 REPOSITORY = 'Alphaproject1998/wuwa-tappo-linux'
@@ -106,6 +109,11 @@ X_WINDOW = re.compile(r'^\s*(0x[0-9a-f]+) (?:"(.*)"|\(has no name\)): \("([^"]*)
 LOG_SIGNATURES = (
 	('bridge', r'Traceback \(most recent call last\)', 'The bridge crashed'),
 	('bridge', r'helper exited with|helper pipe closed', 'The bridge\'s helper inside Wine stopped'),
+	(
+		'bridge', r'hooking thread .* menus failed|loading .*tappo-menu.* failed|doesn\'t have the menu hooks|menu item\'s window failed|not adding .* to Tappo\'s menus',
+		'The bridge couldn\'t add Linux Settings to Tappo\'s menus',
+	),
+	('bridge', r'couldn\'t open the settings window', 'Linux Settings in Tappo\'s menu couldn\'t open the settings window'),
 	('bridge', r'sending vk .* failed', 'Wine refused keys the bridge sent, so those taps didn\'t count'),
 	('bridge', r'foreground window failed|stand-in window failed', 'The fullscreen stand-in failed, which Enter Game Mode in Fullscreen depends on'),
 	('bridge', r'not keeping the pet on its screen', 'The bridge couldn\'t keep the pet on its screen'),
@@ -348,17 +356,34 @@ def pe_layout(path):
 	return 'not laid out yet (the launcher does that on the next start)'
 
 
-def runtime_patcher():
-	# Read from the patcher, so a file it starts patching later, or a new patch in one it already does, is checked here too.
+def load_module(name, path):
 	sys.dont_write_bytecode = True
-	spec = importlib.util.spec_from_file_location('patch_runtime', PROJECT / 'runtime' / 'patch-runtime.py')
+	spec = importlib.util.spec_from_file_location(name, path)
 	module = importlib.util.module_from_spec(spec)
 	spec.loader.exec_module(module)
 	return module
 
 
+def runtime_patcher():
+	# Read from the patcher, so a file it starts patching later, or a new patch in one it already does, is checked here too.
+	return load_module('patch_runtime', PROJECT / 'runtime' / 'patch-runtime.py')
+
+
+def settings_parser():
+	# The parser the bridge and the launcher use, so the report reads the file the way they do.
+	try:
+		return load_module('tappo_settings', SETTINGS_PARSER)
+	except OSError:
+		return None
+
+
 def above_fullscreen():
-	# The Makefile's own default when the file isn't there.
+	# tappo-launch points winex11.so at one build on each fresh start, so this is the build Tappo runs on, or will start on unless the setting changes.
+	try:
+		return not os.readlink(WINEX11).endswith('.below')
+	except OSError:
+		pass
+	# A runtime from before both builds went by this file, with the Makefile's own default when it isn't there.
 	try:
 		return ABOVE_FULLSCREEN_FILE.read_text().strip() != 'no'
 	except OSError:
@@ -387,14 +412,45 @@ def bridge_libraries():
 	return dict.fromkeys(re.findall(r"CDLL\('([^']+)'\)", read_text(BRIDGE)), 'the bridge')
 
 
-def bridge_argument(report, name):
+# def bridge_argument(report, name):
+# 	argv = report.bridge.argv if report.bridge else []
+# 	for index, value in enumerate(argv):
+# 		if value == name and index + 1 < len(argv):
+# 			return argv[index + 1]
+# 		if value.startswith(f'{name}='):
+# 			return value.partition('=')[2]
+# 	return None
+
+
+def bridge_option(report, key):
+	# The running bridge's own flags win over the settings file, as they do in the bridge.
 	argv = report.bridge.argv if report.bridge else []
 	for index, value in enumerate(argv):
-		if value == name and index + 1 < len(argv):
-			return argv[index + 1]
-		if value.startswith(f'{name}='):
+		if value == f'--no-{key}':
+			return 'no'
+		if value.startswith(f'--{key}='):
 			return value.partition('=')[2]
-	return None
+		if value == f'--{key}':
+			following = argv[index + 1] if index + 1 < len(argv) else None
+			return 'yes' if following is None or following.startswith('--') else following
+	return report.linux_settings.get(key)
+
+
+def bridge_number(report, key, default):
+	try:
+		return float(bridge_option(report, key) or default)
+	except ValueError:
+		return default
+
+
+def bridge_switch(report, key, default):
+	value = bridge_option(report, key)
+	if value is None or not report.settings_parser:
+		return default
+	try:
+		return report.settings_parser.boolean(value)
+	except ValueError:
+		return default
 
 
 def git_blob(path):
@@ -501,7 +557,8 @@ def screen_of(rect, monitors):
 
 def saved_screen(report):
 	state_home = os.environ.get('XDG_STATE_HOME') or HOME / '.local' / 'state'
-	path = bridge_argument(report, '--screen-file') or Path(state_home) / 'tappo-bridge' / 'screens.json'
+	# path = bridge_argument(report, '--screen-file') or Path(state_home) / 'tappo-bridge' / 'screens.json'
+	path = bridge_option(report, 'screen-file') or Path(state_home) / 'tappo-bridge' / 'screens.json'
 	try:
 		homes = json.loads(read_text(path))
 	except ValueError:
@@ -532,7 +589,8 @@ def taskbar_copy(report, stage, copy):
 		return []
 	if not above_fullscreen():
 		return ['Taskbar copy: not used, the window manager lists the pet itself']
-	mirroring = bool(report.bridge) and float(bridge_argument(report, '--mirror-poll') or 1) > 0
+	# mirroring = bool(report.bridge) and float(bridge_argument(report, '--mirror-poll') or 1) > 0
+	mirroring = bool(report.bridge) and bridge_number(report, 'mirror-poll', 1) > 0
 	hidden = '_TAPPO_BRIDGE_HIDDEN' in stage.properties
 	lines = [
 		f'Wine\'s taskbar mark on the pet: {"yes" if "_WINE_TASKBAR_TAB" in stage.properties else "no"}',
@@ -545,7 +603,8 @@ def taskbar_copy(report, stage, copy):
 		report.flag('The pet has been left invisible, it\'s marked as hidden behind a taskbar copy that isn\'t there')
 	if copy and copy.rect != stage.rect:
 		report.flag('The taskbar copy isn\'t sitting on the pet, so something else moved it and the bridge couldn\'t put it back')
-	if copy and report.bridge and report.pin_script is False and '--no-pin-script' not in report.bridge.argv:
+	# if copy and report.bridge and report.pin_script is False and '--no-pin-script' not in report.bridge.argv:
+	if copy and report.bridge and report.pin_script is False and bridge_switch(report, 'pin-script', True):
 		report.flag('The KWin script that tells the bridge when a fullscreen window covers the taskbar copy isn\'t loaded')
 	return lines
 
@@ -560,6 +619,8 @@ class Report:
 		self.tappo = next((process for process in self.ours if is_tappo(process)), None)
 		self.bridge = next((process for process in self.procs if process.comm == 'tappo-bridge'), None)
 		self.settings = read_settings(self.prefix)
+		self.settings_parser = settings_parser()
+		self.linux_settings, self.settings_problems = self.settings_parser.load(migrate=False) if self.settings_parser else ({}, [])
 		self.pin_script = None
 		self.summary = {}
 		self.flags = []
@@ -754,38 +815,69 @@ def runtime(report):
 		summary['Runtime'] = f'{version}, unpatched'
 
 	above = above_fullscreen()
-	lines.append(f'Above fullscreen games: {"yes" if above else "no, built with --no-above-fullscreen"}')
+	# lines.append(f'Above fullscreen games: {"yes" if above else "no, built with --no-above-fullscreen"}')
+	lines.append(f'Above fullscreen games: {"yes" if above else "no"}, by the build winex11.so points at')
 	if not above:
 		summary['Runtime'] += ', not above fullscreen games'
 
 	lines.append('')
 	patcher = runtime_patcher()
 	total = absent = extra = 0
+	single_build = False
+	# for relative_path, patch in patcher.PATCHES.items():
+	# 	sites = patcher.patch_sites(patch, above)
+	# 	missing = missing_sites(RUNTIME / relative_path, sites)
+	# 	# Sites left out on purpose have to be absent too.
+	# 	# left_out = [] if above else patch.get('above_fullscreen', [])
+	# 	left_out = patcher.other_build_sites(patch, above)
+	# 	unwanted = [start for start, _, _ in left_out if start not in missing_sites(RUNTIME / relative_path, left_out)]
+	# 	total += len(sites)
+	# 	absent += len(missing)
+	# 	extra += len(unwanted)
+	# 	line = f'{relative_path}: {sha256(RUNTIME / relative_path)}, {len(sites) - len(missing)} of {len(sites)} patch sites in place'
+	# 	if missing:
+	# 		line += f', missing {", ".join(hex(start) for start in missing)}'
+	# 	if unwanted:
+	# 		line += f', sites for the {"--no-above-fullscreen" if above else "above-fullscreen"} build in place: {", ".join(hex(start) for start in unwanted)}'
+	# 	lines.append(line)
 	for relative_path, patch in patcher.PATCHES.items():
-		sites = patcher.patch_sites(patch, above)
-		missing = missing_sites(RUNTIME / relative_path, sites)
-		# Sites left out on purpose have to be absent too.
-		# left_out = [] if above else patch.get('above_fullscreen', [])
-		left_out = patcher.other_build_sites(patch, above)
-		unwanted = [start for start, _, _ in left_out if start not in missing_sites(RUNTIME / relative_path, left_out)]
-		total += len(sites)
-		absent += len(missing)
-		extra += len(unwanted)
-		line = f'{relative_path}: {sha256(RUNTIME / relative_path)}, {len(sites) - len(missing)} of {len(sites)} patch sites in place'
-		if missing:
-			line += f', missing {", ".join(hex(start) for start in missing)}'
-		if unwanted:
-			line += f', sites for the {"--no-above-fullscreen" if above else "above-fullscreen"} build in place: {", ".join(hex(start) for start in unwanted)}'
-		lines.append(line)
+		path = RUNTIME / relative_path
+		builds = [(path, relative_path, above)]
+		if 'above_fullscreen' in patch and path.is_symlink():
+			lines.append(f'{relative_path}: links to {os.readlink(path)}')
+			builds = [(Path(patcher.variant_path(path, build)), patcher.variant_path(relative_path, build), build) for build in (True, False)]
+		elif 'above_fullscreen' in patch:
+			single_build = True
+		for file, name, build in builds:
+			sites = patcher.patch_sites(patch, build)
+			missing = missing_sites(file, sites)
+			# Sites left out on purpose have to be absent too.
+			left_out = patcher.other_build_sites(patch, build)
+			unwanted = [start for start, _, _ in left_out if start not in missing_sites(file, left_out)]
+			total += len(sites)
+			absent += len(missing)
+			extra += len(unwanted)
+			line = f'{name}: {sha256(file)}, {len(sites) - len(missing)} of {len(sites)} patch sites in place'
+			if missing:
+				line += f', missing {", ".join(hex(start) for start in missing)}'
+			if unwanted:
+				line += f', sites for the {"below" if build else "above"}-fullscreen build in place: {", ".join(hex(start) for start in unwanted)}'
+			lines.append(line)
 	if absent:
 		summary['Runtime'] += f', {absent} of {total} patch sites missing'
 		report.flag(f'The patched Wine doesn\'t match this checkout, {absent} of its {total} patch sites aren\'t in place (./install.sh rebuilds it)')
-	if extra and above:
-		summary['Runtime'] += ', built for --no-above-fullscreen though that\'s off'
-		report.flag('The patched Wine leaves the pet to the window manager though it should keep it above fullscreen games (./install.sh rebuilds it)')
-	elif extra:
-		summary['Runtime'] += ', above-fullscreen patch in place though turned off'
-		report.flag('The patched Wine still keeps the pet above fullscreen games though --no-above-fullscreen turned that off (./install.sh rebuilds it)')
+	# if extra and above:
+	# 	summary['Runtime'] += ', built for --no-above-fullscreen though that\'s off'
+	# 	report.flag('The patched Wine leaves the pet to the window manager though it should keep it above fullscreen games (./install.sh rebuilds it)')
+	# elif extra:
+	# 	summary['Runtime'] += ', above-fullscreen patch in place though turned off'
+	# 	report.flag('The patched Wine still keeps the pet above fullscreen games though --no-above-fullscreen turned that off (./install.sh rebuilds it)')
+	if extra:
+		summary['Runtime'] += ', builds mixed up'
+		report.flag('The patched Wine has the above-fullscreen and below-fullscreen sites mixed up in one build of winex11.so (./install.sh rebuilds it)')
+	if single_build:
+		summary['Runtime'] += ', from before tappo-settings'
+		report.flag('The patched Wine has only one build of winex11.so, from before tappo-settings, so above-fullscreen can\'t switch until ./install.sh rebuilds it')
 
 	lines.append(f'build/ole32.dll: {sha256(PROJECT / "build" / "ole32.dll")}')
 	lines.append(f'Input helper: {"built" if HELPER.exists() else "not built"}')
@@ -793,6 +885,12 @@ def runtime(report):
 	if HELPER.exists() and source.stat().st_mtime > HELPER.stat().st_mtime:
 		lines.append('  helper/tappo-input.c has changed since')
 		report.flag('The input helper is older than its source (./install.sh rebuilds it)')
+	# The name behind the link, since a running Tappo can still hold an older build.
+	lines.append(f'Menu library: {MENU_LIBRARY.resolve().name if MENU_LIBRARY.exists() else "not built"}')
+	sources = [path for path in (PROJECT / 'helper').glob('tappo-menu.*') if path.is_file()]
+	if MENU_LIBRARY.exists() and any(path.stat().st_mtime > MENU_LIBRARY.stat().st_mtime for path in sources):
+		lines.append('  helper/tappo-menu.* has changed since')
+		report.flag('The library that adds Linux Settings to Tappo\'s menus is older than its source (./install.sh rebuilds it)')
 	return lines
 
 
@@ -888,6 +986,34 @@ def tappo_settings(report):
 	if not report.settings:
 		return ['Couldn\'t find them, Tappo may not have saved any yet']
 	return [f'{name}: {value}' for name, value in report.settings.items()]
+
+
+@section('Settings on the Linux side')
+def linux_settings(report):
+	parser = report.settings_parser
+	if not parser:
+		return ['settings/tappo-settings.py is missing from this checkout']
+	there = parser.SETTINGS_FILE.exists()
+	lines = [f'Settings file: {parser.SETTINGS_FILE}{"" if there else ", not there, so everything is at its default"}']
+	lines += [f'  {key} = {value}' for key, value in report.linux_settings.items()]
+	lines += [f'  {problem}' for problem in report.settings_problems]
+	if ABOVE_FULLSCREEN_FILE.exists():
+		lines.append(f'build/above-fullscreen: still there, saying {read_text(ABOVE_FULLSCREEN_FILE).strip() or "nothing"}')
+
+	arguments = parser.bridge_arguments(parser.unit_command())
+	extra = [token for index, token in enumerate(arguments) if token != '--prefix' and (index == 0 or arguments[index - 1] != '--prefix')]
+	lines.append(f'Flags in the bridge\'s unit, which win over the file: {" ".join(extra) if extra else "none"}')
+
+	try:
+		wanted = parser.boolean(report.linux_settings.get('above-fullscreen', 'yes'))
+	except ValueError:
+		wanted = True
+	active = above_fullscreen()
+	lines.append(f'Above fullscreen games: set to {"yes" if wanted else "no"}, and winex11.so is on the {"above" if active else "below"}-fullscreen build')
+	# Only the launcher switches builds, at a fresh start, so a difference here is a change still waiting for one.
+	if wanted != active and WINEX11.is_symlink():
+		lines.append(f'  That switches the next time Tappo starts{", as it was running before the change" if report.tappo else ""}')
+	return lines
 
 
 @section('Integration')
@@ -1003,8 +1129,9 @@ def window_manager(report):
 		if front_script:
 			loaded = kwin_script_loaded(front_script)
 			lines.append(f'KWin script {front_script}: {"unknown" if loaded is None else "loaded" if loaded else "not loaded"}')
-			poll = bridge_argument(report, '--fullscreen-poll')
-			wanted = report.bridge and '--no-front-script' not in report.bridge.argv and (poll is None or float(poll) > 0)
+			# poll = bridge_argument(report, '--fullscreen-poll')
+			# wanted = report.bridge and '--no-front-script' not in report.bridge.argv and (poll is None or float(poll) > 0)
+			wanted = report.bridge and bridge_switch(report, 'front-script', True) and bridge_number(report, 'fullscreen-poll', 0.5) > 0
 			if loaded is False and wanted:
 				report.flag('The KWin script that tells the bridge which window is in front isn\'t loaded, so fullscreen Wayland games won\'t start game mode')
 		exclusions = kwinrc.get('Round-Corners', {}).get('Exclusions')
@@ -1132,8 +1259,9 @@ def x_windows(report):
 			if report.settings.get('gameMode') is False:
 				report.flag('Game Mode is off but the pet has no click layer showing, so it can\'t be clicked')
 
-		bridge_argv = report.bridge.argv if report.bridge else ()
-		if any('XdndAware' in window.properties for window in (stage, click_layer) if window) and '--keep-drop-targets' not in bridge_argv:
+		# bridge_argv = report.bridge.argv if report.bridge else ()
+		# if any('XdndAware' in window.properties for window in (stage, click_layer) if window) and '--keep-drop-targets' not in bridge_argv:
+		if any('XdndAware' in window.properties for window in (stage, click_layer) if window) and not bridge_switch(report, 'keep-drop-targets', False):
 			report.flag('Tappo\'s windows still take drag and drop, so dragging an image over the pet can stop it taking clicks until Tappo restarts')
 
 		saved = saved_screen(report)

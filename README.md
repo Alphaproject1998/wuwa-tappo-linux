@@ -33,6 +33,7 @@ https://github.com/user-attachments/assets/b3ad5a2c-d901-4bc0-a26e-a653fe1cf484
 
 - KDE Plasma 6 on Wayland, ideally (see above). Tested on Arch (Plasma 6.8) and Fedora (Plasma 6.7).
 - Tested on an NVIDIA and AMD GPU. Intel should behave the same - the transparency in particular is unproven there.
+- Works with Tappo 1.0.6, the newest version I've checked. Tappo updates itself, so you may end up ahead of that; I check each new version once it's out and bump this line when it passes. If an update breaks something before then, [report it](#reporting-a-bug).
 - Arch, Fedora, or something that can run Arch's Wine package. The Wine patches only fit one exact build (see [Wine version](#wine-version)), so the installer downloads that build from the Arch Linux Archive instead of using yours.
 - A few packages:
   - On Arch:
@@ -45,8 +46,9 @@ https://github.com/user-attachments/assets/b3ad5a2c-d901-4bc0-a26e-a653fe1cf484
     ```
   `wine` is only there for the libraries the downloaded Wine needs.
 - Your user in the `input` group, so the bridge can read your keyboards and mice. That lets every program you run read your keyboards too, so think about it on a shared machine.
+- Optionally, Qt 6's `qml` tool for the settings window, which Plasma already has (`qt6-declarative` on Arch). Without it, the settings open as a menu in a terminal.
 
-The installer checks the last two and offers to sort them out. It also downloads the two Windows installers Tappo needs, both from their official sources: Microsoft's WebView2 runtime, and the latest Tappo from the same place [Kuro's download page](https://download-wutheringwaves-wuwatappo.kurogames-global.com/download/en/) gets it.
+The installer checks the packages and the `input` group and offers to sort them out. It also downloads the two Windows installers Tappo needs, both from their official sources: Microsoft's WebView2 runtime, and the latest Tappo from the same place [Kuro's download page](https://download-wutheringwaves-wuwatappo.kurogames-global.com/download/en/) gets it.
 
 ## Setup
 
@@ -75,18 +77,18 @@ Steps that are already done get skipped, so if something goes wrong halfway, fix
 - `--autostart` starts Tappo when you log in. You can switch it off again on the Autostart page in System Settings.
 - `--desktop-shortcut` and `--no-desktop-shortcut` answer the desktop shortcut question before it's asked.
 - `--no-menu-entry` keeps Tappo out of your app menu. The entry is still there, hidden, because the browser login comes back through it. Updates keep it hidden, and `--menu-entry` puts it back.
-- `--no-above-fullscreen` lets fullscreen games cover the pet again, clicks on that spot included, and Show Taskbar Icon then lists Tappo itself rather than the bridge's copy. Updates keep that too, and `--above-fullscreen` brings the pet back on top. Switching rebuilds the patched Wine, which takes a few seconds.
+- `--no-above-fullscreen` lets fullscreen games cover the pet again, clicks on that spot included, and Show Taskbar Icon then lists Tappo itself rather than the bridge's copy. Updates keep that too, and `--above-fullscreen` brings the pet back on top. Both do the same as Keep the pet above fullscreen games in [Settings](#settings), which takes effect the next time Tappo starts.
 - `--keep-installers` keeps the WebView2 and Tappo installers it downloads. Otherwise they're deleted at the end, since they're only needed to set up a new prefix.
 
-Besides the prefix, it installs the `ole32` fix, the bridge as a user service, a menu entry and a logout script. The logout script quits Tappo properly when you log out, restart or shut down from Plasma, the way Windows would, instead of leaving it to get killed, so your pet's state gets saved. It's listed under Logout Scripts on the Autostart page in System Settings, and `runtime/tappo-quit` does the same thing by hand.
+Besides the prefix, it installs the `ole32` fix, the bridge as a user service, a menu entry, the [settings](#settings) tool and a logout script. The logout script quits Tappo properly when you log out, restart or shut down from Plasma, the way Windows would, instead of leaving it to get killed, so your pet's state gets saved. It's listed under Logout Scripts on the Autostart page in System Settings, and `runtime/tappo-quit` does the same thing by hand.
 
-If you use the Rounded Corners KWin effect, it also offers to exclude Tappo from it, since the effect draws an outline round Tappo's panels. It only asks during a new setup, so if you change your mind later, `make corners-exclusion` does the same thing.
+If you use the Rounded Corners KWin effect, it also offers to exclude Tappo from it, since the effect draws an outline round Tappo's panels. It only asks during a new setup, so if you change your mind later, switch it in [Settings](#settings), or run `make corners-exclusion` (or `make remove-corners-exclusion`).
 
 To keep Tappo off your taskbar and pager, switch off Show Taskbar Icon in its settings. You can switch it back on whenever you need it for OBS capture: the entry it gets is the bridge's copy of the pet, which is the window to pick in OBS, and the pet still stays above fullscreen games either way.
 
 If you're using any force blur KWin effects, like `kwin-effects-forceblur` or `kwin-effects-better-blur-dx`, make sure to add an exclusion for the class `wuwatappo.exe` otherwise a blur will cover your entire screen
 
-The installer offers that exclusion for Better Blur and Better Blur DX when they're set to blur every window except the listed ones, on updates as well, and `make blur-exclusion` does the same thing. Doing it by hand, the class has to be `wuwatappo.exe` exactly, all lowercase, since the list is matched case for case.
+The installer offers that exclusion for Better Blur and Better Blur DX when they're set to blur every window except the listed ones, on updates as well, and Settings and `make blur-exclusion` do the same thing. Doing it by hand, the class has to be `wuwatappo.exe` exactly, all lowercase, since the list is matched case for case.
 
 ### By hand
 
@@ -100,11 +102,11 @@ make app TAPPO_INSTALLER=$HOME/Downloads/WuwaTappo-global_1.0.2_x64-setup.exe
 make install
 ```
 
-- `make runtime` downloads Arch's `wine-11.20-1` package (about 80 MB), checks its hash and patches it into `build/wine-runtime`. `ABOVE_FULLSCREEN=no` builds it without the patch that keeps the pet above fullscreen games, and the choice is saved in `build/above-fullscreen`, so later runs keep it.
+- `make runtime` downloads Arch's `wine-11.20-1` package (about 80 MB), checks its hash and patches it into `build/wine-runtime`. It builds `winex11.so` twice, with and without the patch that keeps the pet above fullscreen games, and the launcher links the one your settings ask for whenever Tappo starts.
 - `make prefix` creates the Wine prefix and sets it up for 32-bit windows. For a prefix other than `~/Games/wuwa-tappo`, pass `WINEPREFIX=/some/path` to every `make` command.
 - `make webview2` and `make app` run the two installers. The WebView2 one is the **Evergreen Standalone Installer (x64)** from Microsoft's [WebView2 download page](https://developer.microsoft.com/microsoft-edge/webview2/).
-- `make install` does the rest. Run it after `make app`, because the menu entry borrows the icon Wine pulled out of the installer. Each part of it is also its own target (`ole32`, `service`, `launcher`, `logout-script`).
-- `make autostart`, `make desktop-shortcut`, `make corners-exclusion` and `make blur-exclusion` are the optional extras. `MENU_ENTRY=no` on `make install` hides the menu entry.
+- `make install` does the rest. Run it after `make app`, because the menu entry borrows the icon Wine pulled out of the installer. Each part of it is also its own target (`ole32`, `service`, `launcher`, `settings-entry`, `logout-script`).
+- `make autostart`, `make desktop-shortcut`, `make corners-exclusion` and `make blur-exclusion` are the optional extras, and `remove-corners-exclusion` and `remove-blur-exclusion` undo the last two. `MENU_ENTRY=no` on `make install` hides the menu entry and `SETTINGS_ENTRY=no` the settings one; either stays hidden on later runs until it's given `yes`.
 
 ### Updating
 
@@ -114,6 +116,25 @@ Quit Tappo from its tray icon first, then run the `get.sh` line again. In a clon
 git pull
 ./install.sh
 ```
+
+## Settings
+
+Everything on the Linux side can be changed from **Wuwa Tappo Settings** in your app menu, or by running `tappo-settings` (linked into `~/.local/bin`; it's `settings/tappo-settings.py` in this folder). Tappo's own settings stay in Tappo.
+
+It's also **Linux Settings** in Tappo's own menus, the pet's right-click and the tray icon's, just under Tappo's Settings, and when you right-click Wuwa Tappo in the app menu, in the taskbar or on the desktop. On Plasma its Desktop integration page can give it a global shortcut, which then shows up with the rest in System Settings under Shortcuts. On other desktops, a custom shortcut that runs `tappo-settings` does the same. Opening it again while it's open brings the open one forward on Plasma.
+
+The item in Tappo's menus comes from a small library the bridge has Wine load into Tappo, which adds it each time a menu opens and takes it out again when it closes, so Tappo's files are never changed and the menus are as Tappo made them whenever the bridge isn't running. The Desktop integration page can turn it off or change what it says.
+
+Its first page shows whether Tappo and the bridge are running, which fullscreen build Tappo is on, the Wine runtime and their recent output, with buttons to restart Tappo or the bridge and to collect a bug report. After that, the window has a page for each part: the menu entries, its own shortcut and the item in Tappo's menus, autostart, desktop shortcut and KWin exclusions, fullscreen and game mode, input, the cursor, the taskbar copy, screens, update notices, how Tappo is launched, and the rest of the bridge's options under Advanced. Each setting says what it does and when it applies. Desktop entries and exclusions change straight away, a bridge setting restarts the bridge, and a launch setting, keeping the pet above fullscreen games among them, takes effect the next time Tappo starts, so the window offers to restart Tappo if it's running. Without Qt 6's `qml` tool it opens a menu in the terminal instead.
+
+From a terminal:
+
+- `tappo-settings show` lists every setting, its value and where that comes from.
+- `tappo-settings get KEY` and `tappo-settings set KEY VALUE` read and change one. `set` asks before restarting Tappo, and `--restart` or `--no-restart` answers for scripts.
+- `tappo-settings reset KEY` puts one back to its default, and `reset --all` every one in the settings file.
+- `tappo-settings menu` opens the terminal menu anywhere, and `tappo-settings restart-tappo` quits Tappo, restarts the bridge and starts Tappo again.
+
+They're saved in `~/.config/wuwa-tappo/settings.conf`, outside this folder so updates leave them alone. It only holds what you've changed, as `key = value` lines with `yes` or `no` for switches, so it's fine to edit by hand. The desktop entries, exclusions and shortcut aren't in it, since the files and Plasma's own shortcut list already say that. A flag in the bridge's unit, or one of the launcher's variables (`WINEDEBUG`, `GLIBC_TUNABLES`, `TAPPO_HUGE_PAGES`, `__NV_X11_DISABLE_EXPLICIT_SYNC`, `TAPPO_QUIT_TIMEOUT`) set in your environment, still wins over the file, and `tappo-settings show` says when one does.
 
 ## The bridge
 
@@ -139,15 +160,17 @@ And it gives Show Taskbar Icon something to show. The patched Wine keeps the pet
 
 Controllers don't go through the bridge at all. Tappo reads them itself through XInput, and Wine passes the pad's buttons on whichever window has focus, so controller presses count while you're playing, the same as on Windows.
 
-Options (`python3 bridge/tappo-bridge.py --help` has the full list):
+Its options, each a setting of the same name in [Settings](#settings) without the `--`, where a switch like `--no-shortcuts` becomes `shortcuts = no` (`python3 bridge/tappo-bridge.py --help` has the full list):
 
 - `--mouse-hand left|right|off`: which stand-in a click sends, or ignore clicks.
 - `--real-keys`: send your real keys instead of stand-ins. Tappo then sees everything you type, and so does whichever of its windows Wine last focused.
 - `--no-shortcuts`: send stand-ins for Tappo's shortcuts too. They then only work while one of its windows has the keyboard.
 - `--no-menu-close`: leave Tappo's menu open when you click outside it. A click on a Wayland window then never closes it.
+- `--no-menu-item`: leave Linux Settings out of Tappo's tray and pet menus, which the bridge's helper otherwise adds through `build/tappo-menu.dll`.
+- `--menu-item-label TEXT`: what that item says, Linux Settings by default. It stays as written whatever language Tappo is in.
 - `--fullscreen-poll SECONDS`: how often to check whether a fullscreen app is in front, for "Enter Game Mode in Fullscreen". 0.5 by default; 0 turns that off.
 - `--no-front-script`: don't load `bridge/front-window.js` into KWin. It tells the bridge which window is in front and whether it's fullscreen, which the bridge can't see for itself when that's a Wayland window. Like the copy's script, it lives in KWin's memory under its own name and goes when the bridge stops. Without it, only fullscreen apps running through Xwayland put Tappo in game mode.
-- `--keep-take-focus`: leave the window manager free to give the keyboard to the pet when you click it. With `--no-above-fullscreen` the window manager handles the pet's click layer, and would take the keyboard off the app you're typing in on every click, which Windows never does, so the bridge tells it the click layer doesn't take focus. Tappo's panels still do.
+- `--keep-take-focus`: leave the window manager free to give the keyboard to the pet when you click it. With the pet not kept above fullscreen games, the window manager handles its click layer, and would take the keyboard off the app you're typing in on every click, which Windows never does, so the bridge tells it the click layer doesn't take focus. Tappo's panels still do.
 - `--mirror-poll SECONDS`: how often to look again for Tappo asking for a taskbar entry and for a fullscreen window over the copy, on top of what Xwayland reports as it happens. 1 by default; 0 turns the copy off, so Show Taskbar Icon does nothing.
 - `--mirror-settle SECONDS`: how long the copy stays invisible before it takes over from the pet, when it first opens and when it comes back after Show Desktop, so your window animations have finished first. 1 by default; raise it if the pet blinks as Show Taskbar Icon comes on.
 - `--no-pin-script`: don't load `bridge/pin-copy.js` into KWin. While it runs, the bridge has KWin load that small script to tell it when a fullscreen window has the copy covered, so the real pet can show over it. The bridge can't see that for itself with Wayland apps, nor with any app when the copy is on another virtual desktop. The script lives in KWin's memory under its own name and goes when the bridge stops, so your window rules and other scripts are left alone. Without it, fullscreen Wayland apps cover the pet, and a fullscreen game on another virtual desktop brings the pet there too.
@@ -164,7 +187,7 @@ Options (`python3 bridge/tappo-bridge.py --help` has the full list):
 - `--screen-switch-wait SECONDS`: how long to give each of Tappo's screen switches before looking where the pet went. 3 by default.
 - `--screen-file PATH`: where to remember the pet's screen between restarts. `~/.local/state/tappo-bridge/screens.json` by default; an empty string remembers it only until Tappo quits.
 
-To change them, run `systemctl --user edit tappo-bridge.service` and override `ExecStart`.
+Change them in [Settings](#settings). Flags added to the unit with `systemctl --user edit tappo-bridge.service`, overriding `ExecStart`, still work and win over the settings.
 
 ## Memory
 
@@ -172,8 +195,8 @@ Tappo is seven WebView2 windows, so it was never going to be tiny, but most of t
 
 - Wine can only share a DLL between processes by mapping it straight from the file, and it can only do that when every section starts on a 4 KB boundary in the file. `msedge.dll` uses 512-byte boundaries, so each of the eleven WebView2 processes that load it read in its own 335 MB copy. Before each start the launcher runs `runtime/align-pe.py`, which rewrites `msedge.dll` in the prefix with its sections moved onto 4 KB boundaries, the code and data themselves untouched. It does the same for `WuwaTappo.exe`, whose 64 MB of built-in web files then only take up memory once they're read. It also clears the ASLR flag on `msedge.dll`, because Wine relocates an ASLR DLL separately in every process, which made part of it private to each one again. Edge's own copy in `EdgeCore` stays as it was, and both files get rewritten again after an update.
 - Wine keeps a byte of bookkeeping for every 4 KB page a process reserves, and wrote all of them even for pages that are never used. Each WebView2 renderer reserves about 1.6 TB, so that was 400 MB of zeros per renderer. The patched Wine skips writes that wouldn't change anything.
-- With transparent huge pages set to `always`, the kernel hands out a whole 2 MB the first time Chromium touches any part of a 2 MB stretch, where Windows works in 4 KB pages. The launcher turns them off for Tappo only. `TAPPO_HUGE_PAGES=1` leaves them on.
-- The first time you open the settings panel, NVIDIA's driver takes about 270 MB in WebView2's GPU process and holds on to it until Tappo closes. Left alone, glibc kept nearer 400 MB, so the launcher caps it at two malloc arenas. Setting your own `GLIBC_TUNABLES` replaces that.
+- With transparent huge pages set to `always`, the kernel hands out a whole 2 MB the first time Chromium touches any part of a 2 MB stretch, where Windows works in 4 KB pages. The launcher turns them off for Tappo only. The huge-pages setting, or `TAPPO_HUGE_PAGES=1`, leaves them on.
+- The first time you open the settings panel, NVIDIA's driver takes about 270 MB in WebView2's GPU process and holds on to it until Tappo closes. Left alone, glibc kept nearer 400 MB, so the launcher caps it at two malloc arenas. The malloc-arenas setting changes that, and your own `GLIBC_TUNABLES` replaces it.
 
 What's left is mostly WebView2's seven renderers, one per window including the five you rarely see, which WebView2 won't let share a process, and NVIDIA's driver.
 
@@ -183,7 +206,7 @@ What's left is mostly WebView2's seven renderers, one per window including the f
 - While your pointer is over other apps, Tappo sees the cursor parked just clear of the X windows, not where it really is.
 - Outside KDE, "Enter Game Mode in Fullscreen" only notices apps that run through Xwayland, which takes in most games under Proton or Wine and many native ones. A fullscreen Wayland app, like a game on Proton's Wayland driver or a video in Firefox, still looks windowed to Tappo there, because the bridge can only ask KWin about those (see `--no-front-script`).
 - The pet's state can reset when Tappo is killed rather than quit. Quitting from the tray or logging out of Plasma keeps it, but a shutdown that skips Plasma, such as `systemctl poweroff` from a terminal, still kills it.
-- While the pet is over a fullscreen game, your compositor has to draw the game in with it instead of sending it straight to the screen, the same as with any overlay. Hiding the pet with its shortcut doesn't help, since Tappo only hides it inside its window and the window stays over the screen. If it costs you frames, switch the pet to another screen while you play (F8 out of the box), or run the installer with `--no-above-fullscreen` so games cover it again.
+- While the pet is over a fullscreen game, your compositor has to draw the game in with it instead of sending it straight to the screen, the same as with any overlay. Hiding the pet with its shortcut doesn't help, since Tappo only hides it inside its window and the window stays over the screen. If it costs you frames, switch the pet to another screen while you play (F8 out of the box), or switch off Keep the pet above fullscreen games in [Settings](#settings) so games cover it again.
 - With Show Taskbar Icon on, a fullscreen Wayland app, like a video in Firefox, covers the pet everywhere but KDE. The bridge can only see Xwayland's windows, and on KDE it hears about the rest from the script it loads into KWin (see `--no-pin-script`).
 - Kuro's login page doesn't like ad blockers or any other filtering. If signing in fails, open the login link in a clean browser with no extensions. Thanks to timurinal for finding that one.
 
@@ -214,7 +237,7 @@ Quit Tappo first, then in the repo's folder (`~/.local/share/wuwa-tappo-linux` i
 ./install.sh --uninstall
 ```
 
-That removes the bridge, the menu and autostart entries, the desktop shortcut, the logout script and what Wine added to your menus and file types when Tappo was installed. It then asks whether to delete the prefix too, which deletes Tappo and everything it saved, so the default is no. `make uninstall` is the same without the question, leaving the prefix alone. After that, delete this folder, which takes the downloaded Wine with it.
+That removes the bridge, the menu and autostart entries, the settings entry with its shortcut and the `tappo-settings` link, the desktop shortcut, the logout script and what Wine added to your menus and file types when Tappo was installed. It then asks whether to delete the prefix too, which deletes Tappo and everything it saved, your settings in `~/.config/wuwa-tappo` included, so the default is no. `make uninstall` is the same without the question, leaving the prefix alone. After that, delete this folder, which takes the downloaded Wine with it.
 
 ## About AI
 

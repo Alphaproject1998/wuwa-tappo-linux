@@ -9,7 +9,7 @@ tappo_installer=
 autostart=ask
 desktop_shortcut=ask
 menu_entry=keep
-above_fullscreen=keep
+above_fullscreen=
 keep_installers=false
 assume_yes=false
 uninstall=false
@@ -42,6 +42,7 @@ Options:
   --no-menu-entry        keep Tappo out of the app menu (logging in still works)
   --menu-entry           put it back in
   --no-above-fullscreen  let fullscreen games cover the pet, and Show Taskbar Icon list Tappo itself rather than a copy
+                         (the same as tappo-settings set above-fullscreen no)
   --above-fullscreen     keep the pet on top of fullscreen games again (the default)
   --keep-installers      keep the downloaded installers in build/ instead of deleting them
   -y, --yes              don't ask anything, take the defaults
@@ -78,7 +79,12 @@ ask() {
 }
 
 run_make() {
-	make --no-print-directory WINEPREFIX="$prefix" DESKTOP_DIR="$desktop" MENU_ENTRY="$menu_entry" ABOVE_FULLSCREEN="$above_fullscreen" "$@"
+	# make --no-print-directory WINEPREFIX="$prefix" DESKTOP_DIR="$desktop" MENU_ENTRY="$menu_entry" ABOVE_FULLSCREEN="$above_fullscreen" "$@"
+	make --no-print-directory WINEPREFIX="$prefix" DESKTOP_DIR="$desktop" MENU_ENTRY="$menu_entry" "$@"
+}
+
+tappo_settings() {
+	python3 -I "$project/settings/tappo-settings.py" "$@"
 }
 
 tappo_running() {
@@ -356,7 +362,7 @@ install_tappo() {
 		warn "using $installer instead"
 	fi
 	[ -n "$installer" ] || die "download the Tappo installer from $tappo_page and run this again, or pass it with --tappo"
-	say "Running Kuro's installer. Click through it. If it starts Tappo when it's done, that copy gets closed again."
+	say "Running Kuro's installer. Click through it. If no window shows within a minute, press Ctrl-C and run ./install.sh again. If it starts Tappo when it's done, that copy gets closed again."
 	run_make app TAPPO_INSTALLER="$(realpath "$installer")"
 	tappo_installed || die "Kuro's installer finished without installing Tappo; run this again to retry"
 	tappo_installed_now=true
@@ -462,6 +468,8 @@ uninstall_everything() {
 		[ -x build/wine-runtime/bin/wineserver ] && WINEPREFIX="$prefix" build/wine-runtime/bin/wineserver -k 2> /dev/null || true
 		rm -rf "$prefix"
 		echo "Deleted $prefix."
+		# Kept with the prefix otherwise, so a reinstall picks up where it left off.
+		rm -rf "${XDG_CONFIG_HOME:-$HOME/.config}/wuwa-tappo"
 	fi
 	echo "To get rid of the downloaded Wine as well, delete $project."
 }
@@ -509,9 +517,9 @@ done
 if [ "$menu_entry" = keep ]; then
 	grep -qsx 'NoDisplay=true' "$HOME/.local/share/applications/wuwa-tappo.desktop" && menu_entry=no || menu_entry=yes
 fi
-if [ "$above_fullscreen" = keep ]; then
-	grep -qsx no "$project/build/above-fullscreen" && above_fullscreen=no || above_fullscreen=yes
-fi
+# if [ "$above_fullscreen" = keep ]; then
+# 	grep -qsx no "$project/build/above-fullscreen" && above_fullscreen=no || above_fullscreen=yes
+# fi
 cd "$project"
 
 if $uninstall; then
@@ -541,12 +549,14 @@ if $tappo_installed_now; then
 	WINEPREFIX="$prefix" build/wine-runtime/bin/wineserver -w
 fi
 
-say "Installing the ole32 fix, the bridge, the menu entry and the logout script"
+say "Installing the ole32 fix, the bridge, the menu entries, the settings tool and the logout script"
 if grep -qsF "\"WINEPREFIX=$prefix\"" "$desktop/Wuwa Tappo.desktop" || grep -qsaF WuwaTappoGlobal "$desktop/Wuwa Tappo.lnk"; then
 	wine_shortcut_found=true
 fi
 run_make install
 cmp -s build/ole32.dll "$prefix/drive_c/windows/system32/ole32.dll" || die "the ole32 fix didn't stick in $prefix/drive_c/windows/system32"
+[ -z "$above_fullscreen" ] || tappo_settings set above-fullscreen "$above_fullscreen" --no-restart > /dev/null ||
+	warn "above-fullscreen wasn't saved; tappo-settings set above-fullscreen $above_fullscreen does it later"
 set_up_autostart
 set_up_desktop_shortcut
 set_up_corners_exclusion
@@ -554,13 +564,15 @@ set_up_blur_exclusion
 $keep_installers || remove_installers
 
 say "All done"
+echo "Change any of this later with Wuwa Tappo Settings in the app menu, or tappo-settings in a terminal."
 if ask "Start Wuwa Tappo now?" y; then
 	# Started from here directly, Tappo would live in the terminal's cgroup, and System Monitor lists it under the terminal instead of as an app.
-	if command -v kstart > /dev/null; then
-		kstart --application wuwa-tappo > /dev/null 2>&1
-	else
-		WINEPREFIX="$prefix" setsid -f runtime/tappo-launch > /dev/null 2>&1
-	fi
+	# if command -v kstart > /dev/null; then
+	# 	kstart --application wuwa-tappo > /dev/null 2>&1
+	# else
+	# 	WINEPREFIX="$prefix" setsid -f runtime/tappo-launch > /dev/null 2>&1
+	# fi
+	tappo_settings restart-tappo || warn "Tappo didn't start; try Wuwa Tappo in the app menu"
 	echo "It takes a few seconds to appear. Log in from its panel, and the browser hands the login back to it."
 elif [ "$menu_entry" = yes ]; then
 	echo "Start Wuwa Tappo from the app menu whenever you like."

@@ -8,3 +8,9 @@ StartupWMClass=wuwatappo.exe
 MimeType=x-scheme-handler/wuwa-buddy;
 Categories=Game;
 NoDisplay=@NO_DISPLAY@
+Actions=settings;
+
+[Desktop Action settings]
+Name=Linux Settings
+Exec=python3 -I "@PROJECT@/settings/tappo-settings.py" window
+Icon=wuwa-tappo-settings
