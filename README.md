@@ -33,7 +33,7 @@ https://github.com/user-attachments/assets/b3ad5a2c-d901-4bc0-a26e-a653fe1cf484
 
 - KDE Plasma 6 on Wayland, ideally (see above). Tested on Arch (Plasma 6.8) and Fedora (Plasma 6.7).
 - Tested on an NVIDIA and AMD GPU. Intel should behave the same - the transparency in particular is unproven there.
-- Works with Tappo 1.0.6, the newest version I've checked. Tappo updates itself, so you may end up ahead of that; I check each new version once it's out and bump this line when it passes. If an update breaks something before then, [report it](#reporting-a-bug).
+- Works with Tappo 1.0.7, the newest version I've checked. Tappo updates itself, so you may end up ahead of that; I check each new version once it's out and bump this line when it passes. If an update breaks something before then, [report it](#reporting-a-bug).
 - Arch, Fedora, or something that can run Arch's Wine package. The Wine patches only fit one exact build (see [Wine version](#wine-version)), so the installer downloads that build from the Arch Linux Archive instead of using yours.
 - A few packages:
   - On Arch:

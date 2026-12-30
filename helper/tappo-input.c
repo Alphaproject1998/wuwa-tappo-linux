@@ -10,6 +10,7 @@
 #include "tappo-menu.h"
 
 #define STAND_IN_CLASS "TappoFullscreenStandIn"
+#define MODIFIER_WAIT 250
 #define MENU_SCAN_MS 2000
 
 enum {
@@ -42,6 +43,26 @@ static HOOKPROC menu_call, menu_filter;
 static DWORD menu_threads[32];
 static int menu_thread_count;
 
+static BOOL is_modifier(WORD vk)
+{
+	return (vk >= VK_LSHIFT && vk <= VK_RMENU) || vk == VK_LWIN || vk == VK_RWIN;
+}
+
+// Hardware input doesn't wait for the low-level keyboard hooks, and Tappo has more than one.
+// While one passes a key on to the next it can already be handed the key after it, so F8 would reach Wine's hotkeys before the Shift it was sent with.
+static void wait_until_held(WORD vk)
+{
+	DWORD start = GetTickCount();
+
+	while (!(GetAsyncKeyState(vk) & 0x8000)) {
+		if (GetTickCount() - start >= MODIFIER_WAIT) {
+			fprintf(stderr, "Wine never showed vk %#x as held\n", vk);
+			return;
+		}
+		Sleep(1);
+	}
+}
+
 static void send_key(WORD vk, WORD scan, BOOL extended, BOOL down, BOOL as_hardware)
 {
 	INPUT input = {0};
@@ -62,6 +83,7 @@ static void send_key(WORD vk, WORD scan, BOOL extended, BOOL down, BOOL as_hardw
 		return;
 	}
 	if (verbose) fprintf(stderr, "key vk=%#x scan=%#x ext=%d down=%d hw=%d\n", vk, scan, extended, down, as_hardware);
+	if (as_hardware && down && is_modifier(vk)) wait_until_held(vk);
 }
 
 static void move_cursor(int root_x, int root_y)

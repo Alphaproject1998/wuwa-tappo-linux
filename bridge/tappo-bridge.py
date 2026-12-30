@@ -1941,6 +1941,12 @@ class Session:
 			if not sent:
 				return
 			key, hardware, modifiers = sent
+			# Alt or Win let go before the shortcut's own key waits for it, as a lone release would open the stale window's system menu.
+			if code in MODIFIER_BITS and hardware:
+				shortcut = next((other for held, other in self.pressed.items() if other[1] and held not in MODIFIER_BITS), None)
+				if shortcut:
+					shortcut[2].append(key)
+					return
 			await self.send_key(key, False, hardware)
 			for modifier in reversed(modifiers):
 				await self.send_key(modifier, False, True)
@@ -1965,16 +1971,12 @@ class Session:
 		kept_from_tappo = landing == 'missed' and code in FUNCTION_KEYS
 		if is_shortcut or kept_from_tappo:
 			# The server matches RegisterHotKey on its own key state, so the modifiers have to be pressed in Wine too.
-			# They stay down until the key is let go: a lone Alt or Win release would open the stale window's system menu.
-			needed = []
 			if is_shortcut and landing == 'elsewhere' and not self.options.real_keys:
-				needed = [key for bit, key in MODIFIER_KEYS.items() if modifiers & bit]
+				await self.press_modifiers(modifiers)
 			key = (vk, *scan_code(code))
-			for modifier in needed:
-				await self.send_key(modifier, True, True)
 			# Tappo catches F12, which Windows won't register, with a hook that skips injected keys.
 			await self.send_key(key, True, True)
-			self.pressed[code] = (key, True, needed)
+			self.pressed[code] = (key, True, [])
 			return
 
 		candidates = self.stand_ins_for(code)
@@ -1988,6 +1990,16 @@ class Session:
 			return
 		self.pressed[code] = (stand_in, False, [])
 		await self.send_key(stand_in, True)
+
+	async def press_modifiers(self, modifiers):
+		for bit, key in MODIFIER_KEYS.items():
+			codes = [code for code in self.held if MODIFIER_BITS.get(code) == bit]
+			if not modifiers & bit or any(self.pressed.get(code, (None, False))[1] for code in codes):
+				continue
+			await self.send_key(key, True, True)
+			# The real modifier takes over from its stand-in, whose release is never sent, or the one press would count as two taps.
+			# Tappo ignores the next press of a stand-in it thinks is held and counts its release, so that tap isn't lost.
+			self.pressed[codes[0]] = (key, True, [])
 
 	async def send_key(self, key, down, hardware=False):
 		vk, scan, extended = key
